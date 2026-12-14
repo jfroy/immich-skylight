@@ -285,9 +285,19 @@ Migrations use [golang-migrate](https://github.com/golang-migrate/migrate) with 
 and manual rollback with the `migrate` CLI; the daemon never runs them.
 
 CI (`.github/workflows`): `ci.yaml` runs vet/test/build on PRs and main; `image.yaml`
-builds multi-arch on every push to main (and PRs, without pushing), pushes to GHCR with
-provenance + SBOM and signs with cosign; `release.yaml` does the same for `v*` tags with
-semver tags.
+checks that the multi-arch image builds on PRs and main without pushing; `release.yaml`
+builds `v*` tags, pushes to GHCR with semver tags, provenance + SBOM, and signs with
+cosign.
+
+## Releases
+
+Releases are automatic. Renovate merges minor, patch and digest updates once CI
+passes. release-please keeps a release pull request open for everything merged
+since the last tag and merges it every Monday; the tag it pushes builds
+`ghcr.io/jfroy/immich-skylight` for amd64 and arm64, signed with cosign keyless.
+Use conventional commits: `feat` and `fix` (including `fix(deps)` for anything
+that ships in the image) cut a release, `chore`, `ci` and `docs` do not. Run the
+release-please workflow by hand to release before Monday.
 
 ## License
 
