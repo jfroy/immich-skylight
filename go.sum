@@ -57,10 +57,10 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.opentelemetry.io/auto/sdk v1.2.2 h1:ErNn7NW2t1F9CFBLb9iyPMyLRbcEd07l5m/StCe9AEE=
 go.opentelemetry.io/auto/sdk v1.2.2/go.mod h1:Ca3X8ec6gdTYjAirla//dnp05ECtQPfN4Ut74OJLVsQ=
-go.opentelemetry.io/contrib/bridges/otelslog v0.20.1 h1:5sHc4ToTFjfSZCtGAAM6jPunICAmJX73htv372T4ipc=
-go.opentelemetry.io/contrib/bridges/otelslog v0.20.1/go.mod h1:oa6kgvyz/3GYW04dohd0++xJIH4xdQY8PAbpeCMaM8M=
-go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.71.0 h1:3g7B90UzBltIDKq1/5mrTGxTnOFDV0ICOhLoxiZ8jlg=
-go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.71.0/go.mod h1:Ef8SuTh59BT7+ofpDxN9z+yOlc4t2GjLmKDgYNJL/NU=
+go.opentelemetry.io/contrib/bridges/otelslog v0.21.1 h1:96tZhzDqmPURwHNe6hPvOT79NQPPOLTSLA0H7hEUmPE=
+go.opentelemetry.io/contrib/bridges/otelslog v0.21.1/go.mod h1:3/LC/EeTk9AATown0bjJFkclss/lnSne1Ec/FCFOvPY=
+go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0 h1:WE8m2HQ/GJ4YrD6Czhz2SD8mk+pw3MDW6auqxuWZKb0=
+go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0/go.mod h1:2YNorYTbKlfeMUPprpE1dtb9A2xcxD52UebsYJRVY1w=
 go.opentelemetry.io/otel v1.48.0 h1:+B+p9J2Mt8jNFzbQddQzBt5dcwIzjYZVeRE1pPaTI6Y=
 go.opentelemetry.io/otel v1.48.0/go.mod h1:eZOWPvdtyhR+5xJ4z53+JXD94Kb6ulSVbRYF5s3Ez9s=
 go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp v0.24.0 h1:nU6KeHUhxNGvgMS51MRmfJRQibbE/BL60NG7TxKLeZU=
@@ -73,8 +73,6 @@ go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0 h1:VU+Lg
 go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0/go.mod h1:/XhwmD+kqbGuJZrNYKdkuP6ysLv9FBVfps7XEb4hPCc=
 go.opentelemetry.io/otel/log v1.48.0 h1:End7kfHjTOT7m2aQxasIeXyk03VkGja8OLy/z11DzOw=
 go.opentelemetry.io/otel/log v1.48.0/go.mod h1:J2AqJn5ckRJ/7/gAyI1tvhuy/kjMuKrbnDZ7mkkHPE8=
-go.opentelemetry.io/otel/log/global v1.48.0 h1:Vu8wgWqVrQM1xaDn05K3psZdq0CaWLEktGTqCYuMw4g=
-go.opentelemetry.io/otel/log/global v1.48.0/go.mod h1:CQNUyv/qTDHD9IW4vc4L5B+ZVFkuMEe3IzBPlhTd1FY=
 go.opentelemetry.io/otel/metric v1.48.0 h1:cnE2xH39/AzZLwuCs5Z8f0y92kdskuAz25cSU+tCXiA=
 go.opentelemetry.io/otel/metric v1.48.0/go.mod h1:sgzQ/mqhJzbrA2xUtO3Bh7bqoDwZxtuE1tXBJfS9Lhw=
 go.opentelemetry.io/otel/metric/x v0.70.0 h1:Td11/3l9/LFa5NhIesdVZimVrDYYweXW0PmpLeZ7viI=
