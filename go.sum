@@ -49,8 +49,10 @@ github.com/prometheus/procfs v0.21.1 h1:GljZCt+zSTS+NZq88cyQ1LjZ+RCHp3uVuabBWA5+
 github.com/prometheus/procfs v0.21.1/go.mod h1:aB55Cww9pdSJVHk0hUf0inxWyyjPogFIjmHKYgMKmtY=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
-github.com/sebrandon1/go-skylight v0.2.2 h1:MSQr9SfVlFoCil1z+AXlCKPNDpwgkWi7WYbyZXxrUec=
-github.com/sebrandon1/go-skylight v0.2.2/go.mod h1:tpIjZPV3Bur1iKXX4jkJo61vi07a4vuS8fFPHuEmC6k=
+github.com/sebrandon1/go-skylight v0.2.13 h1:VVOpW+86dPnoHKdvqr/VAsQ3uLDPOJ+JMNffBb+eHz8=
+github.com/sebrandon1/go-skylight v0.2.13/go.mod h1:NFIvOvHqsrTv9Ht4iLnAajDo1i33IIS19SIAh32m/Uk=
+github.com/sebrandon1/go-toolbox v0.1.4 h1:SlDnzTQIz0/pLeKbBedErPsnGNz7rY6dApagvzn6gC0=
+github.com/sebrandon1/go-toolbox v0.1.4/go.mod h1:nahQYtiikVMzSN8AY0FuuWOWriTPcFC7Kv5h2wGyebI=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
