@@ -1,6 +1,6 @@
 module github.com/jfroy/immich-skylight
 
-go 1.27.0
+go 1.27.5
 
 require (
 	github.com/golang-migrate/migrate/v4 v4.20.1
