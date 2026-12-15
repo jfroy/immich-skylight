@@ -9,7 +9,7 @@
 # set IMMICH_URL=http://immich-server:2283 in .env.
 services:
   immich-skylight:
-    image: ghcr.io/jfroy/immich-skylight:latest
+    image: ghcr.io/jfroy/immich-skylight:latest@sha256:7e34a030f39d3ad5cbe86b99b0d154f609251ea8f5bee0862776372a6b3f3e11
     container_name: immich-skylight
     restart: unless-stopped
     command: [run]
