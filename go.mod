@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/golang-migrate/migrate/v4 v4.20.1
 	github.com/prometheus/client_golang v1.25.0
-	github.com/sebrandon1/go-skylight v0.2.13
+	github.com/sebrandon1/go-skylight v0.2.14
 	go.opentelemetry.io/contrib/bridges/otelslog v0.21.1
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0
 	go.opentelemetry.io/otel v1.48.0
