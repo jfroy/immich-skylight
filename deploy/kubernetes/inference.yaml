@@ -105,7 +105,7 @@ metadata:
 spec:
   modelRef: shieldstral-3b
   runtime: vllm
-  image: vllm/vllm-openai:v0.30.0@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90
+  image: vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
   skipModelInit: true # vLLM downloads the pinned revision itself
   priority: batch # never preempts other workloads
   nodeSelector:
@@ -146,7 +146,7 @@ metadata:
 spec:
   modelRef: qwen35-9b
   runtime: vllm
-  image: vllm/vllm-openai:v0.30.0@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90
+  image: vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
   skipModelInit: true
   priority: batch # never preempts other workloads
   nodeSelector:
@@ -167,6 +167,8 @@ spec:
     - --kv-cache-memory-bytes=2147483648
     - --enforce-eager
     - '--limit-mm-per-prompt={"image":6,"video":0}'
+    # Without this, the model can pad its JSON with blanks until the token limit.
+    - '--structured-outputs-config={"backend":"xgrammar","disable_any_whitespace":true}'
   env:
     - { name: HF_HOME, value: /cache/huggingface }
   extraVolumes:
