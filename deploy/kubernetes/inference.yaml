@@ -16,6 +16,9 @@
 # any-nvidia-gpu); nothing here requests nvidia.com/gpu. Pair this with
 # INFERENCE_ANALYSIS_WINDOW so batches start in quiet hours.
 #
+# Apply this to a namespace of its own (here: skylight-inference). Neither the router nor
+# vLLM authenticates callers, and nothing in the daemon's namespace needs to reach them.
+#
 # The daemon reaches the models through a LiteLLM gateway, never directly. Declare one
 # deployment per model there, with the same names, and give the daemon a virtual key
 # limited to these two models:
@@ -24,18 +27,25 @@
 #     - model_name: shieldstral-003ec7e2
 #       litellm_params: &local
 #         model: hosted_vllm/shieldstral-003ec7e2
-#         api_base: http://skylight-router-proxy.default.svc.cluster.local:8080/v1
+#         api_base: http://skylight-router-proxy.skylight-inference.svc.cluster.local:8080/v1
 #         max_retries: 0   # the daemon owns retries: a gateway retry holds the
 #         num_retries: 0   # request for another swapBudget
-#         no-log: true     # keep prompts and photo assessments out of log callbacks
 #       model_info: { mode: chat, disable_background_health_check: true }
 #     - model_name: qwen3.5-9b-c2022362
 #       litellm_params: { <<: *local, model: hosted_vllm/qwen3.5-9b-c2022362 }
 #       model_info: { mode: chat, disable_background_health_check: true }
+#   litellm_settings:
+#     default_team_settings:
+#       - team_id: immich-skylight
+#         turn_off_message_logging: true
 #
-# Health checks are off because each one would load a model. Do not configure
-# fallbacks for these models (the daemon also refuses them on every request). Leave
-# LiteLLM's request_timeout above INFERENCE_TIMEOUT.
+# Create the virtual key in the team immich-skylight. The team setting redacts prompts
+# and photo assessments in LiteLLM's log callbacks. LiteLLM's metrics are kept, and carry
+# the team's name.
+#
+# Health checks are off because each one would load a model. Do not configure fallbacks
+# for these models (the daemon also refuses them on every request). Leave LiteLLM's
+# request_timeout above INFERENCE_TIMEOUT.
 #
 # Weights are pinned with vLLM's --revision/--tokenizer-revision (the served model
 # name carries the same commit, so a different revision cannot answer under the

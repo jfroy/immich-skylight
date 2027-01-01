@@ -627,7 +627,7 @@ that failed first:
 - The GPU is claimed only through the `any-nvidia-gpu` DRA template; nothing requests
   `nvidia.com/gpu`.
 - All inference goes through LiteLLM, so the manifest has no per-stage endpoint. LiteLLM's
-  retries, health checks and request logging are off for the two models
+  retries and health checks are off for the two models, and its request log is redacted
   ([design](recommender-design.md#inference-gateway)).
 - The engine version is not pinned for calibration. Thresholds need a margin, and the
   evaluation is repeated after engine updates

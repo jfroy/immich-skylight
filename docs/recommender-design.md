@@ -590,7 +590,7 @@ models on demand, or family photos:
 |---|---|---|
 | Retries a 503 twice | `max_retries: 0`, `num_retries: 0` | The router has already held the request for `swapBudget`. The daemon owns waits and retries. |
 | Falls back to another model when configured | no fallbacks, and the daemon sends `disable_fallbacks: true` | A fallback could send a photo to a cloud model. The request flag holds even if someone adds a default fallback later. |
-| Sends prompts and responses to log callbacks (image data is truncated) | `no-log: true` | Assessments describe family photos. The cost is that LiteLLM records no metrics or spend rows for successful local calls; the router and vLLM export their own metrics. |
+| Sends prompts and responses to log callbacks (image data is truncated) | the key belongs to a team with `turn_off_message_logging: true` in `default_team_settings` | Assessments describe family photos. Redaction keeps the request, token and latency metrics, labelled with the team. `no-log: true` would drop them for successful calls, and `turn_off_message_logging` on a deployment has no effect. |
 | Health checks call the model | `disable_background_health_check: true` | Each check would load a model. |
 | Ends requests at `request_timeout` | above `INFERENCE_TIMEOUT` | The router holds requests while it loads a model. |
 | Renames the backend's `Retry-After` to `llm_provider-retry-after` | none | The daemon reads both. |
@@ -601,8 +601,13 @@ cannot see which weights answered. The binding is the LiteLLM entry, whose name,
 model and vLLM `--served-model-name` carry the same commit; vLLM and the router reject
 any other name.
 
-These behaviors were checked with the Go clients against LiteLLM 1.117.0-rc.1 and a fake
-router, including that a configured fallback is not used.
+These behaviors were checked against LiteLLM 1.117.0-rc.1 and a fake router, including
+that a configured fallback is not used. One gap remains: LiteLLM rejects an invalid key
+before it knows the team, so the prompt text of such a request is logged. Image data is
+truncated and there is no assessment to log.
+
+The router and vLLM do not authenticate callers, so they run in a namespace of their own
+that admits only the gateway, the LLMKube operator and the metrics scraper.
 
 #### Engine updates
 

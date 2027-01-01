@@ -338,9 +338,10 @@ hours.
 The daemon calls both models through one inference gateway, a
 [LiteLLM](https://docs.litellm.ai/) proxy: `INFERENCE_BASE_URL` is the gateway and
 `INFERENCE_API_KEY` a virtual key limited to the two models. The header of
-`inference.yaml` has the gateway's model entries. They turn off gateway retries, health
-checks (each would load a model) and request logging (assessments describe family
-photos). Every local request also tells LiteLLM not to use a fallback model, so a photo
+`inference.yaml` has the gateway's settings. They turn off gateway retries and health
+checks (each would load a model), and put the key in a team whose request logs are
+redacted (assessments describe family photos). LiteLLM still counts the daemon's requests
+and tokens. Every local request also tells LiteLLM not to use a fallback model, so a photo
 never reaches a cloud model by way of the gateway.
 
 **Remote inference:** `INFERENCE_PROVIDER=openai-compatible` calls an OpenAI-compatible
