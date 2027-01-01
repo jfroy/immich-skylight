@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"slices"
 	"sort"
@@ -62,7 +61,6 @@ type StageSpec struct {
 	Name     string       `json:"name"`
 	Kind     string       `json:"kind"`
 	Role     string       `json:"role"`
-	Endpoint string       `json:"endpoint,omitempty"`
 	Model    string       `json:"model,omitempty"`
 	Instruct string       `json:"instruct,omitempty"`
 	Signals  []SignalSpec `json:"signals,omitempty"`
@@ -198,10 +196,6 @@ func ParseManifest(b []byte, architecture string) (*Manifest, error) {
 
 func validatePolicyClassifier(s *StageSpec) []error {
 	var errs []error
-	u, err := url.Parse(s.Endpoint)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		errs = append(errs, fmt.Errorf("stage %s: endpoint must be an http(s) URL of the OpenAI-compatible router", s.Name))
-	}
 	if s.Model == "" {
 		errs = append(errs, fmt.Errorf("stage %s: model (served name carrying the pinned revision) is required", s.Name))
 	}

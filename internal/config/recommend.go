@@ -146,7 +146,7 @@ type Inference struct {
 // Enabled reports whether any analyzer is configured.
 func (i Inference) Enabled() bool { return i.Provider != "" && i.Provider != ProviderNone }
 
-// Local reports a self-hosted vLLM provider behind a model-pool router.
+// Local reports self-hosted vLLM models behind a gateway and a model-pool router.
 func (i Inference) Local() bool { return i.Provider == ProviderVLLM }
 
 // Control configures the authenticated control-plane listener.
@@ -391,6 +391,9 @@ func validateRecommend(p *strictEnv, c *Config, r *Recommend) {
 	if inf.Enabled() {
 		if inf.BaseURL == "" || inf.Model == "" || inf.ModelRevision == "" {
 			p.fail("INFERENCE_BASE_URL, INFERENCE_MODEL and INFERENCE_MODEL_REVISION are required (a mutable alias is not a revision)")
+		}
+		if inf.APIKey == "" {
+			p.fail("INFERENCE_API_KEY is required (for example an inference-gateway virtual key)")
 		}
 		if strings.HasPrefix(strings.ToLower(inf.BaseURL), "http://") && !inf.AllowInsecureHTTP {
 			p.fail("INFERENCE_BASE_URL must use https (set INFERENCE_ALLOW_INSECURE_HTTP=true only for a trusted local endpoint)")

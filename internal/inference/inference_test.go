@@ -165,7 +165,7 @@ func TestManifest(t *testing.T) {
 			ss = append(ss, map[string]any{"name": s, "query": "Is " + s + " visible?", "hold": 0.2, "reject": 0.5})
 		}
 		return map[string]any{"name": name, "kind": "policy_classifier", "role": "required",
-			"endpoint": "http://skylight-router-proxy:8080/v1", "model": "shieldstral-003ec7e2",
+			"model":    "shieldstral-003ec7e2",
 			"instruct": "Be strict.", "signals": ss, "tile_edge": 1540, "max_views": 16, "timeout": "360s"}
 	}
 	vlm := map[string]any{"name": "vlm", "kind": "vlm", "role": "required"}
@@ -216,6 +216,9 @@ func TestManifest(t *testing.T) {
 	withAnalyzer := guard("guard", all...)
 	withAnalyzer["analyzer_id"] = "x"
 	reject("analyzer_id is derived", withAnalyzer, vlm)
+	withEndpoint := guard("guard", all...)
+	withEndpoint["endpoint"] = "http://elsewhere:8080/v1"
+	reject("a stage endpoint bypassing the gateway", withEndpoint, vlm)
 	// Single-vlm may not carry a required classifier.
 	single2 := map[string]any{"version": "v1", "architecture": "single-vlm", "stages": []any{guard("guard", all...), vlm}}
 	if _, err := ParseManifest(mustMarshal(single2), "single-vlm"); err == nil {
@@ -357,8 +360,8 @@ func TestOpenAILocalMode(t *testing.T) {
 			http.Error(w, "loading", http.StatusServiceUnavailable)
 			return
 		}
-		if r.Header.Get("Authorization") != "" {
-			t.Error("no API key configured: no Authorization header expected")
+		if got := r.Header.Get("Authorization"); got != "Bearer sk-virtual" {
+			t.Errorf("Authorization = %q", got)
 		}
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &body)
@@ -367,7 +370,7 @@ func TestOpenAILocalMode(t *testing.T) {
 			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5}})
 	}))
 	defer srv.Close()
-	c, err := NewOpenAI(OpenAIOptions{BaseURL: srv.URL + "/v1", Model: "qwen3.5-9b-c2022362", Revision: "c202236235762e1c871ad0ccb60c8ee5ba337b9a", Local: true})
+	c, err := NewOpenAI(OpenAIOptions{BaseURL: srv.URL + "/v1", APIKey: "sk-virtual", Model: "qwen3.5-9b-c2022362", Revision: "c202236235762e1c871ad0ccb60c8ee5ba337b9a", Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,6 +389,9 @@ func TestOpenAILocalMode(t *testing.T) {
 	kw, _ := body["chat_template_kwargs"].(map[string]any)
 	if kw["enable_thinking"] != false {
 		t.Errorf("chat_template_kwargs = %v", body["chat_template_kwargs"])
+	}
+	if body["disable_fallbacks"] != true {
+		t.Errorf("disable_fallbacks = %v", body["disable_fallbacks"])
 	}
 	img := body["messages"].([]any)[1].(map[string]any)["content"].([]any)[1].(map[string]any)["image_url"].(map[string]any)
 	if _, ok := img["detail"]; ok {

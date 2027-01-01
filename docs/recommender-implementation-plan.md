@@ -255,6 +255,8 @@ executed as the tasks in [section 9](#9-local-inference-rework).
   VLM through an LLMKube ModelPool, analyzed in batch phases grouped by backend model.
 - Implement per-signal two-threshold bands, full coverage with tiles, reject>hold>pass
   fusion, and shadow isolation. Required local screening completes before any VLM call.
+- Send all inference through the LiteLLM gateway with one URL and key; stages name models,
+  never endpoints, and requests forbid gateway fallbacks.
 - Treat model-pool swaps (503) and gateway throttling (429) as bounded waits that defer
   work without using attempts; gate batch starts on size, delay and a UTC analysis window.
 - No plate OCR or age/identity inference; an unanswered or low-confidence yes/no is
@@ -430,8 +432,11 @@ material in repository fixtures or forwarded to prohibited provider endpoints.
 Compare baseline/cascade on a held-out split; report per-category misses/false
 exclusions/holds, sample sizes, uncertainty and approved pool. Calibrate the guard's
 per-signal hold/reject thresholds (placeholders today) and show Shieldstral's recall on
-small, partial and background regions, which a whole-image classifier may miss. Freeze revision/
-threshold artifacts on promotion. A failed evaluation leaves previews operational
+small, partial and background regions, which a whole-image classifier may miss. Leave a
+margin between each hold threshold and the lowest-scoring labeled positive, because vLLM
+updates are not held back and can shift scores slightly. Freeze weight revision/threshold
+artifacts on promotion, keep the report, and repeat the evaluation job after a minor or
+major vLLM update ([engine updates](recommender-design.md#engine-updates)). A failed evaluation leaves previews operational
 but automatic publish-tag mutation disabled, rather than lowering requirements.
 
 ### Gate 3 — Operational rollout through the API
@@ -440,8 +445,10 @@ but automatic publish-tag mutation disabled, rather than lowering requirements.
    selector inventory; back up state and set scoped provider credentials.
    Deploy `deploy/kubernetes/inference.yaml` and check that on-the-fly FP8 works for
    both models on the Ada card and that each fits in VRAM beside the GPU's other
-   tenants; smoke-test one guard and one VLM request through the router (confirm the
-   guard's top logprobs contain plain `yes`/`no` tokens).
+   tenants. Declare the two models and the daemon's virtual key in LiteLLM; smoke-test one
+   guard and one VLM request through LiteLLM with that key (confirm the guard's top
+   logprobs contain plain `yes`/`no` tokens), and confirm that the gateway's log storage
+   holds nothing from either call.
 2. Deploy private control API/docs in review mode, publish projection paused; confirm
    auth/read-only behavior and exact tag adoption preview. Use `require-existing` if
    operators provision tags beforehand; `create` otherwise.
@@ -537,8 +544,8 @@ service. It was replaced (NudeNet was archived in 2024) by the design in
 a Shieldstral policy classifier and a Qwen3.5-9B VLM, both on stock vLLM under LLMKube,
 analyzed in batch phases so only one model is loaded at a time. Owner decisions:
 all-local inference; vLLM deployed with LLMKube; the 9B VLM with an analysis window
-rather than a 4B fallback; an upstream LLMKube patch for reclaim-to-zero; Compose stays
-sync-only.
+rather than a 4B fallback; LLMKube's `reclaim-down` for reclaim-to-zero; all inference
+through LiteLLM; engine updates are never held back; Compose stays sync-only.
 
 ### Work breakdown
 
@@ -550,14 +557,15 @@ package tests green.
 | 1. Manifest | `policy_classifier` stage kind with `SignalSpec`s, backend grouping (`BackendKey`, `Phases()`), VLM must be the last stage; `detector` kind and its HTTP client removed | `internal/inference/pipeline.go`, `schemas/inference-pipeline.specialist-cascade.json` | `TestManifest` |
 | 2. Guard client | Per view × signal requests, `ScoreYesNo`, `EvaluateGuard`; 503 from the local router → `swapping`, 429 → `rate_limited`, `WaitFor` | `internal/inference/{guard,openai}.go` | `TestScoreYesNo`, `TestEvaluateGuard`, `TestPolicyClassifierClassify`, `TestPolicyClassifierErrors`, `TestWaitFor` |
 | 3. VLM local mode | `OpenAIOptions.Local`: `chat_template_kwargs`, no `detail`, analyzer ID `vllm` | `internal/inference/openai.go` | `TestOpenAILocalMode` |
-| 4. Config | `INFERENCE_PROVIDER=vllm` (empty key allowed, timeout ≥ 6m), batch size/delay/timeout, swap wait, UTC analysis windows | `internal/config/{recommend,window}.go` | `TestInferenceLocal`, `TestWindows` |
+| 4. Config | `INFERENCE_PROVIDER=vllm` (key required, timeout ≥ 6m), batch size/delay/timeout, swap wait, UTC analysis windows | `internal/config/{recommend,window}.go` | `TestInferenceLocal`, `TestWindows` |
 | 5. State | `DeferWork` (fenced, attempt not used), `ReadyWorkStats` | `internal/state/recommend.go` | `TestDeferWorkAndReadyStats` |
 | 6. Guard stage | `GuardClient` replaces the detector client; `runGuard` with its own evidence cache key | `internal/recommend/{service,analysis}.go`, `cmd/immich-skylight/recommend.go` | `TestCascadeGuard` |
 | 7. Batch phases | `prepareItem` / stage / `finalizeItem`, `analyzeBatch`, phase worker pool, wait allowance | `internal/recommend/{batch,analysis}.go` | `TestBatchPhasesOrder`, `TestBatchParallelEvaluationRunsAllStages`, `TestBatchSwapWait`, `TestBatchGatewayThrottleWaits`, `TestBatchDeadlineDefers` |
 | 8. Batch gating | Size/delay/window gating of the background loop; chunked, window-aware analysis jobs with status `deferred`; batch metrics | `internal/recommend/{analysis,jobs}.go`, `internal/metrics/recommend.go`, `docs/api-errors.md` | `TestAnalysisTickGating`, `TestAnalysisJobWindowDefers`, `TestJobRunnerFlow` |
 | 9. Deploy and removal | `deploy/kubernetes/inference.yaml`, recommender env and manifest ConfigMap, README and `.env.example`; removed `services/classifiers`, `schemas/classifier-contract.md`, `deploy/kubernetes/classifiers.yaml`, `deploy/compose/compose.recommender.yaml`, the CI `classifiers` job and the `classifiers-test` Makefile target | `deploy/`, docs | kubeconform against the LLMKube CRD schemas |
-| 10. Upstream patch | LLMKube `ModelPool`: `swapPolicy: reclaim` with an empty `default` scales the resident member to zero; tests, API doc comments and regenerated CRDs | local clone of `defilantech/llmkube` at `d316268`; the owner submits it | LLMKube `make test` |
+| 10. Idle scale-to-zero | Landed upstream as `swapPolicy: reclaim-down` with `reclaimAfter` (LLMKube 0.11); the manifests use it and leave `replicas` to the pool | `deploy/kubernetes/inference.yaml` | Real 0.11.5 operator on a local cluster with a fake vLLM: cold load, swap, idle to zero, unchanged by re-apply |
 | 11. Verification | All gates: `make lint`, `go test -race ./...`, `make build`, regenerated ogen code identical, cross-compiles (`linux/arm64`, `darwin/arm64`, `windows/amd64`, `freebsd/amd64`, `CGO_ENABLED=0`), a daemon smoke run with provider `vllm` | — | — |
+| 12. LiteLLM gateway | Guard and VLM share `INFERENCE_BASE_URL`/`INFERENCE_API_KEY`; the stage `endpoint` field is removed; `disable_fallbacks` on every local request; the relayed `Retry-After` is read; the router admits only the gateway | `internal/inference/{guard,openai,pipeline}.go`, `internal/config/recommend.go`, `deploy/kubernetes/` | `TestPolicyClassifierUsesGatewayKeyWithoutFallbacks`, `TestSwapWaitReadsGatewayRelayedRetryAfter`, `TestLocalRouterMisconfigurationIsNotASwap`, `TestOpenAILocalMode`, `TestManifest`, `TestInferenceLocal` |
 
 ### Failure modes pinned by tests
 
@@ -618,8 +626,12 @@ that failed first:
   `Model` has no revision field.
 - The GPU is claimed only through the `any-nvidia-gpu` DRA template; nothing requests
   `nvidia.com/gpu`.
-- In the LLMKube patch, an empty `default` under `reclaim` means "scale to zero". The
-  maintainers may prefer an explicit field.
+- All inference goes through LiteLLM, so the manifest has no per-stage endpoint. LiteLLM's
+  retries and health checks are off for the two models, and its request log is redacted
+  ([design](recommender-design.md#inference-gateway)).
+- The engine version is not pinned for calibration. Thresholds need a margin, and the
+  evaluation is repeated after engine updates
+  ([design](recommender-design.md#engine-updates)).
 
 ### Known limitations
 
@@ -637,6 +649,5 @@ that failed first:
 - Tests run the phase worker pool at concurrency 1 only; the shared wait allowance has
   no multi-worker test.
 
-Still open: the upstream LLMKube patch (until it lands, scale the loaded model down by
-hand after a sweep), the deploy-time FP8/VRAM checks and live smoke test (gate 3), and
-guard threshold calibration (gate 2).
+Still open: the deploy-time FP8/VRAM checks and live smoke test (gate 3), and guard
+threshold calibration (gate 2).

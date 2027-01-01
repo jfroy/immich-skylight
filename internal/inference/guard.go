@@ -113,21 +113,30 @@ func EvaluateGuard(spec StageSpec, scores map[string][]float64, uncertain map[st
 	return out
 }
 
-// PolicyClassifier calls a yes/no policy classifier (Shieldstral) through
-// an OpenAI-compatible chat endpoint.
-type PolicyClassifier struct {
-	spec StageSpec
-	base *url.URL
-	http *http.Client
+// PolicyClassifierOptions locates the inference gateway. The stage manifest
+// names only the model: no stage has an endpoint of its own.
+type PolicyClassifierOptions struct {
+	BaseURL   string
+	APIKey    string
+	Transport http.RoundTripper
 }
 
-// NewPolicyClassifier validates the endpoint. No network calls are made.
-func NewPolicyClassifier(spec StageSpec, transport http.RoundTripper) (*PolicyClassifier, error) {
-	u, err := url.Parse(strings.TrimRight(spec.Endpoint, "/"))
-	if err != nil || u.Host == "" {
-		return nil, fmt.Errorf("stage %s: invalid endpoint %q", spec.Name, spec.Endpoint)
+// PolicyClassifier calls a yes/no policy classifier (Shieldstral) through
+// the OpenAI-compatible inference gateway.
+type PolicyClassifier struct {
+	spec   StageSpec
+	base   *url.URL
+	apiKey string
+	http   *http.Client
+}
+
+// NewPolicyClassifier validates the gateway URL. No network calls are made.
+func NewPolicyClassifier(spec StageSpec, o PolicyClassifierOptions) (*PolicyClassifier, error) {
+	u, err := parseBaseURL(o.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("stage %s: %w", spec.Name, err)
 	}
-	return &PolicyClassifier{spec: spec, base: u, http: &http.Client{Transport: transport, Timeout: spec.CallTimeout(),
+	return &PolicyClassifier{spec: spec, base: u, apiKey: o.APIKey, http: &http.Client{Transport: o.Transport, Timeout: spec.CallTimeout(),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
@@ -182,12 +191,16 @@ func (p *PolicyClassifier) ask(ctx context.Context, query string, v media.View) 
 			}},
 		},
 		"max_tokens": 1, "temperature": 0, "logprobs": true, "top_logprobs": 20,
+		"disable_fallbacks": true, // see chatRequest.DisableFallbacks
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base.JoinPath("chat/completions").String(), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if p.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	}
 	resp, err := p.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {

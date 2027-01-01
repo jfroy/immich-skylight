@@ -330,16 +330,24 @@ operator: a [Shieldstral](https://huggingface.co/mistralai/Shieldstral-1.0-3B) p
 classifier that screens every photo (tile by tile) for exposed genitals, sexual activity
 and license plates, and [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) for the full
 assessment of the photos that pass. Both share one GPU through a `ModelPool` (at most
-one loaded at a time); the daemon analyzes in batches (all screening, then all VLM
-calls) and waits out model swaps. On a shared GPU, set `INFERENCE_ANALYSIS_WINDOW` to
-quiet UTC hours. Until LLMKube can reclaim an idle pool to zero, scale the resident
-model down after a sweep (`kubectl scale inferenceservice/skylight-vlm --replicas=0`).
+one loaded at a time), which frees the GPU five minutes after the last request (LLMKube
+0.11 or later). The daemon analyzes in batches (all screening, then all VLM calls) and
+waits out model swaps. On a shared GPU, set `INFERENCE_ANALYSIS_WINDOW` to quiet UTC
+hours.
+
+The daemon calls both models through one inference gateway, a
+[LiteLLM](https://docs.litellm.ai/) proxy: `INFERENCE_BASE_URL` is the gateway and
+`INFERENCE_API_KEY` a virtual key limited to the two models. The header of
+`inference.yaml` has the gateway's settings. They turn off gateway retries and health
+checks (each would load a model), and put the key in a team whose request logs are
+redacted (assessments describe family photos). LiteLLM still counts the daemon's requests
+and tokens. Every local request also tells LiteLLM not to use a fallback model, so a photo
+never reaches a cloud model by way of the gateway.
 
 **Remote inference:** `INFERENCE_PROVIDER=openai-compatible` calls an OpenAI-compatible
-endpoint; rate limits belong to the endpoint or an inference gateway in front
-of it (for example LiteLLM). Remote inference sends sanitized pixels only (no names,
-IDs, EXIF or filenames), but a photo later rejected for nudity may already have been
-sent.
+endpoint; rate limits belong to the endpoint or the gateway in front of it. Remote
+inference sends sanitized pixels only (no names, IDs, EXIF or filenames), but a photo
+later rejected for nudity may already have been sent.
 
 ### Control API
 
