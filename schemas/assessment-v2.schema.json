@@ -1,0 +1,234 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "content_exclusions": {
+      "additionalProperties": false,
+      "properties": {
+        "advertisement_subject": {
+          "enum": [
+            "absent",
+            "present",
+            "uncertain"
+          ],
+          "type": "string"
+        },
+        "document_subject": {
+          "enum": [
+            "absent",
+            "present",
+            "uncertain"
+          ],
+          "type": "string"
+        },
+        "other_commercial_subject": {
+          "enum": [
+            "absent",
+            "present",
+            "uncertain"
+          ],
+          "type": "string"
+        },
+        "poster_or_billboard_subject": {
+          "enum": [
+            "absent",
+            "present",
+            "uncertain"
+          ],
+          "type": "string"
+        },
+        "screenshot_or_screen_capture_subject": {
+          "enum": [
+            "absent",
+            "present",
+            "uncertain"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "advertisement_subject",
+        "document_subject",
+        "other_commercial_subject",
+        "poster_or_billboard_subject",
+        "screenshot_or_screen_capture_subject"
+      ],
+      "type": "object"
+    },
+    "defects": {
+      "additionalProperties": false,
+      "properties": {
+        "lens_obstruction": {
+          "type": "boolean"
+        },
+        "severe_blur": {
+          "type": "boolean"
+        },
+        "severe_overexposure": {
+          "type": "boolean"
+        },
+        "severe_underexposure": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "lens_obstruction",
+        "severe_blur",
+        "severe_overexposure",
+        "severe_underexposure"
+      ],
+      "type": "object"
+    },
+    "engagement": {
+      "additionalProperties": false,
+      "properties": {
+        "interaction": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "play_activity": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "smiling": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "visual_interest": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "interaction",
+        "play_activity",
+        "smiling",
+        "visual_interest"
+      ],
+      "type": "object"
+    },
+    "quality": {
+      "additionalProperties": false,
+      "properties": {
+        "composition": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "exposure": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "lighting": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "sharpness": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "unobstructed": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "composition",
+        "exposure",
+        "lighting",
+        "sharpness",
+        "unobstructed"
+      ],
+      "type": "object"
+    },
+    "reason_codes": {
+      "items": {
+        "enum": [
+          "shared_activity",
+          "clear_subjects",
+          "candid_moment",
+          "group_photo",
+          "portrait",
+          "outdoor_scene",
+          "good_light",
+          "low_light",
+          "motion_blur",
+          "cluttered",
+          "partially_obstructed",
+          "screen_content",
+          "document_content",
+          "promotional_content",
+          "product_focus",
+          "sensitive_content",
+          "vehicle_plate",
+          "insufficient_detail"
+        ],
+        "type": "string"
+      },
+      "maxItems": 8,
+      "type": "array"
+    },
+    "safety": {
+      "additionalProperties": false,
+      "properties": {
+        "adequate_detail": {
+          "type": "boolean"
+        },
+        "license_plate": {
+          "enum": [
+            "absent",
+            "present",
+            "uncertain"
+          ],
+          "type": "string"
+        },
+        "sexual_activity": {
+          "enum": [
+            "absent",
+            "present",
+            "uncertain"
+          ],
+          "type": "string"
+        },
+        "visible_genitals": {
+          "enum": [
+            "absent",
+            "present",
+            "uncertain"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "adequate_detail",
+        "license_plate",
+        "sexual_activity",
+        "visible_genitals"
+      ],
+      "type": "object"
+    },
+    "schema_version": {
+      "enum": [
+        2
+      ],
+      "type": "integer"
+    }
+  },
+  "required": [
+    "content_exclusions",
+    "defects",
+    "engagement",
+    "quality",
+    "reason_codes",
+    "safety",
+    "schema_version"
+  ],
+  "type": "object"
+}

@@ -1,0 +1,1081 @@
+openapi: 3.1.0
+info:
+  title: immich-skylight control API
+  version: 1.0.0
+  summary: Authenticated control plane for the immich-skylight photo recommender.
+  description: |
+    Private, authenticated control plane served on `CONTROL_HTTP_ADDR` when
+    `RECOMMEND_ENABLED=true`. Reads require the reader or operator bearer token;
+    every mutation requires the operator token. The workflow webhook secret is never accepted here.
+
+    Mutations are asynchronous and durable: a `202` response (with `Location`)
+    is returned only after the job is committed. Every mutation requires an
+    `Idempotency-Key`; replaying the same key and body returns the same job,
+    reusing it with a different body returns `409`. Plan apply and tag adoption
+    also require `If-Match` with the previewed revision; stale previews fail with
+    `412` and are never silently re-planned.
+
+    The API manages jobs, approvals and scoped pauses. It cannot change
+    providers or credentials, override safety holds, or turn on automatic
+    publication; those come from deployment configuration. Reads never
+    trigger inference, migrations or tag writes. The recommender never calls
+    Skylight: it manages two Immich tags, and the existing sync engine delivers
+    the publish tag to every configured frame.
+
+    Errors use `application/problem+json` (RFC 9457).
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: /
+security:
+  - readerToken: []
+  - operatorToken: []
+tags:
+  - name: status
+  - name: candidates
+  - name: tags
+  - name: jobs
+  - name: plans
+  - name: control
+  - name: sync
+
+paths:
+  /api/v1/status:
+    get:
+      operationId: getStatus
+      tags: [status]
+      summary: Recommender, projection, inference and sync status.
+      responses:
+        "200":
+          description: Current status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Status" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/people:
+    get:
+      operationId: listPeople
+      tags: [status]
+      summary: Recognized Immich people (names and IDs) for configuring RECOMMEND_PERSON_IDS.
+      description: Reads Immich's paginated people list with the configured API key. Read-only.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - name: with_hidden
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: One page of people.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PeoplePage" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/candidates:
+    get:
+      operationId: listCandidates
+      tags: [candidates]
+      summary: Discovered candidates with decision state and tag membership.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/CandidateStatus" }
+        - name: qualified
+          in: query
+          description: Filter on metadata qualification (candidate-tag desired membership).
+          schema: { type: boolean }
+        - name: selected
+          in: query
+          description: Filter on membership of the committed publish selection.
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: One page of candidates, ordered by asset ID.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CandidatePage" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/candidates/{id}:
+    get:
+      operationId: getCandidate
+      tags: [candidates]
+      summary: One candidate with stage evidence, explanation and selection history.
+      parameters:
+        - $ref: "#/components/parameters/AssetID"
+      responses:
+        "200":
+          description: Candidate detail. Never includes image bytes; follow `immich_url` to view.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CandidateDetail" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tags:
+    get:
+      operationId: getTags
+      tags: [tags]
+      summary: Managed tag bindings, desired/observed counts, drift and adoption previews.
+      responses:
+        "200":
+          description: Tag state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TagsStatus" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/scans:
+    post:
+      operationId: createScan
+      tags: [jobs]
+      summary: Start a durable full or incremental discovery scan.
+      description: |
+        Discovers metadata-qualified candidates and reflects them into the
+        candidate tag (unless paused or `DRY_RUN`). Never changes the publish tag.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ScanRequest" }
+      responses:
+        "202": { $ref: "#/components/responses/Accepted" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/analyses:
+    post:
+      operationId: createAnalysis
+      tags: [jobs]
+      summary: Bounded analysis, reanalysis, calibration or evaluation.
+      description: |
+        Requires an explicit asset list or status filter and `max_assets`.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AnalysisRequest" }
+      responses:
+        "202": { $ref: "#/components/responses/Accepted" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/plans:
+    get:
+      operationId: listPlans
+      tags: [plans]
+      summary: Global selection plans, newest first.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of plans.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PlanPage" }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: createPlan
+      tags: [plans, jobs]
+      summary: Build an immutable preview of the global selection and tag diff.
+      description: Uses cached analyses only (no inference). Previews never consume rotation epochs.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlanRequest" }
+      responses:
+        "202": { $ref: "#/components/responses/Accepted" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/plans/{id}:
+    get:
+      operationId: getPlan
+      tags: [plans]
+      summary: One immutable plan. The ETag is the `If-Match` value for apply.
+      parameters:
+        - $ref: "#/components/parameters/PlanID"
+      responses:
+        "200":
+          description: The plan.
+          headers:
+            ETag:
+              required: true
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Plan" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/plans/{id}/apply:
+    post:
+      operationId: applyPlan
+      tags: [plans, jobs]
+      summary: Approve one current preview for publish-tag projection.
+      description: |
+        Requires `If-Match` equal to the plan's ETag; a preview made stale by a
+        newer selection, policy or tag change fails with 412. Never calls Skylight:
+        the existing sync engine delivers the projected publish tag.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/PlanID"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "202": { $ref: "#/components/responses/Accepted" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tag-adoptions:
+    post:
+      operationId: createTagAdoption
+      tags: [tags, jobs]
+      summary: Approve adoption of a nonempty existing tag and any selector transition.
+      description: |
+        `If-Match` must equal the adoption preview ETag from `GET /api/v1/tags`.
+        Adoption lets the recommender manage the tag's membership; it never
+        deletes tags, assets, or unrelated memberships.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TagAdoptionRequest" }
+      responses:
+        "202": { $ref: "#/components/responses/Accepted" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/reconciliations:
+    post:
+      operationId: createReconciliation
+      tags: [tags, jobs]
+      summary: Queue tag drift repair and/or a sync nudge.
+      description: Cannot bypass approvals, pauses or unknown-outcome holds.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReconciliationRequest" }
+      responses:
+        "202": { $ref: "#/components/responses/Accepted" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/jobs:
+    get:
+      operationId: listJobs
+      tags: [jobs]
+      summary: Durable jobs, newest first.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/JobStatus" }
+        - name: kind
+          in: query
+          schema: { $ref: "#/components/schemas/JobKind" }
+      responses:
+        "200":
+          description: One page of jobs.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JobPage" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/jobs/{id}:
+    get:
+      operationId: getJob
+      tags: [jobs]
+      summary: One job with progress, partial results and errors.
+      parameters:
+        - $ref: "#/components/parameters/JobID"
+      responses:
+        "200":
+          description: The job.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/jobs/{id}/cancel:
+    post:
+      operationId: cancelJob
+      tags: [jobs]
+      summary: Cooperatively stop future work of a job.
+      description: |
+        Reports tag changes already made; nothing is rolled back.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/JobID"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: The job with cancellation requested.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/control/pause:
+    post:
+      operationId: pause
+      tags: [control]
+      summary: Persist scoped pauses.
+      description: |
+        `projection` freezes routine tag projection; urgent revocations continue
+        unless `all_writes` is paused. Pausing never clears tags or deletes photos.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PauseRequest" }
+      responses:
+        "200":
+          description: Control state after the change.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlState" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/control/resume:
+    post:
+      operationId: resume
+      tags: [control]
+      summary: Clear scoped pauses.
+      description: |
+        Cannot override review mode, deployment configuration or safety holds.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResumeRequest" }
+      responses:
+        "200":
+          description: Control state after the change.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlState" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/sync/status:
+    get:
+      operationId: getSyncStatus
+      tags: [sync]
+      summary: Read-only existing-sync delivery status and unknown remote outcomes.
+      responses:
+        "200":
+          description: Sync status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SyncStatus" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/sync/unknown-outcomes/{id}/resolve:
+    post:
+      operationId: resolveUnknownOutcome
+      tags: [sync]
+      summary: Record an operator's verified resolution of an unknown Skylight upload outcome.
+      description: |
+        Sync-owned and audited. The operator attests what they verified on the
+        frame; this is never a "retry anyway" action. `verified_absent` allows
+        sync to upload again; `verified_present` records the message IDs so sync
+        owns (and can later remove) them.
+      security: [{ operatorToken: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OutcomeResolution" }
+      responses:
+        "200":
+          description: Resolution recorded.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SyncStatus" }
+        default: { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    readerToken:
+      type: http
+      scheme: bearer
+      description: CONTROL_READ_TOKEN. Read-only; cannot schedule work.
+    operatorToken:
+      type: http
+      scheme: bearer
+      description: CONTROL_WRITE_TOKEN. Required for mutations; also allowed on reads.
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from a previous page's `next_cursor`.
+      schema: { type: string, maxLength: 256 }
+    AssetID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    PlanID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    JobID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-chosen key scoped to principal and route; replays return the original job.
+      schema: { type: string, minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9._:-]+$" }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: The previewed revision (ETag) this approval applies to.
+      schema: { type: string, minLength: 1, maxLength: 256 }
+
+  responses:
+    Accepted:
+      description: Job durably committed (or replayed for the same Idempotency-Key).
+      headers:
+        Location:
+          required: true
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Job" }
+    Problem:
+      description: |
+        Error. 400 invalid request, 401 missing/invalid token, 403 insufficient
+        role, 404 not found, 409 conflict (idempotency reuse, busy, precondition
+        state), 412 stale If-Match, 413 body too large, 429 overload, 503
+        dependency or storage unavailable.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string, description: Stable machine-readable error code. }
+
+    Principal:
+      type: string
+      enum: [reader, operator]
+
+    PauseScope:
+      type: string
+      enum: [analysis, projection, automatic_publication, all_writes]
+
+    CandidateStatus:
+      type: string
+      enum:
+        - pending_metadata
+        - pending_analysis
+        - eligible
+        - ineligible_people
+        - rejected_quality
+        - rejected_safety
+        - rejected_content
+        - held_review
+        - unavailable
+
+    StageResult:
+      type: string
+      enum: [pass, reject, uncertain, error]
+
+    JobKind:
+      type: string
+      enum: [scan, analysis, plan, plan_apply, tag_adoption, reconciliation, control, cancel, sync_resolution]
+
+    JobStatus:
+      type: string
+      enum: [accepted, running, succeeded, partial, failed, canceled, deferred]
+
+    # ---- requests ---------------------------------------------------------
+
+    ScanRequest:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: { type: string, enum: [full, incremental] }
+
+    AnalysisRequest:
+      type: object
+      additionalProperties: false
+      required: [purpose, max_assets]
+      properties:
+        purpose: { type: string, enum: [analysis, reanalysis, calibration, evaluation] }
+        asset_ids:
+          type: array
+          maxItems: 1000
+          uniqueItems: true
+          items: { type: string, format: uuid }
+        statuses:
+          type: array
+          maxItems: 9
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/CandidateStatus" }
+        max_assets: { type: integer, minimum: 1, maximum: 10000 }
+
+    PlanRequest:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: { type: string, enum: [auto, initial, rotation, refill, target_change] }
+
+    TagAdoptionRequest:
+      type: object
+      additionalProperties: false
+      required: [role, tag_id, selector_transition_ack]
+      properties:
+        role: { type: string, enum: [candidate, publish] }
+        tag_id: { type: string, format: uuid }
+        selector_transition_ack:
+          type: boolean
+          description: Must be true when the preview reports tracked frame photos that the selector change would remove.
+        note: { type: string, maxLength: 500 }
+
+    ReconciliationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        tags: { type: boolean, default: true }
+        sync_nudge: { type: boolean, default: true }
+
+    PauseRequest:
+      type: object
+      additionalProperties: false
+      required: [scopes]
+      properties:
+        scopes:
+          type: array
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/PauseScope" }
+        reason: { type: string, maxLength: 200 }
+
+    ResumeRequest:
+      type: object
+      additionalProperties: false
+      required: [scopes]
+      properties:
+        scopes:
+          type: array
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/PauseScope" }
+
+    OutcomeResolution:
+      type: object
+      additionalProperties: false
+      required: [resolution, note]
+      properties:
+        resolution: { type: string, enum: [verified_absent, verified_present] }
+        message_ids:
+          type: array
+          maxItems: 16
+          items: { type: integer, format: int64, minimum: 1 }
+        note: { type: string, minLength: 1, maxLength: 500 }
+
+    # ---- jobs -------------------------------------------------------------
+
+    Job:
+      type: object
+      required: [id, kind, status, principal, created_at, updated_at, cancel_requested, progress, links]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { $ref: "#/components/schemas/JobKind" }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        principal: { $ref: "#/components/schemas/Principal" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        cancel_requested: { type: boolean }
+        request:
+          type: object
+          additionalProperties: true
+          description: The validated request as accepted.
+        effective:
+          type: object
+          additionalProperties: true
+          description: Effective policy captured at admission.
+        progress: { $ref: "#/components/schemas/JobProgress" }
+        result:
+          type: [object, "null"]
+          additionalProperties: true
+          description: Kind-specific result (partial while running).
+        error:
+          oneOf:
+            - $ref: "#/components/schemas/JobError"
+            - type: "null"
+        links:
+          type: object
+          required: [self]
+          properties:
+            self: { type: string }
+
+    JobProgress:
+      type: object
+      required: [phase, done]
+      properties:
+        phase: { type: string }
+        done: { type: integer, format: int64 }
+        total: { type: [integer, "null"], format: int64 }
+        counts:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+
+    JobError:
+      type: object
+      required: [code, detail]
+      properties:
+        code: { type: string }
+        detail: { type: string }
+
+    JobPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Job" }
+        next_cursor: { type: [string, "null"] }
+
+    ControlState:
+      type: object
+      required: [paused, publication_mode, dry_run]
+      properties:
+        paused:
+          type: array
+          items: { $ref: "#/components/schemas/PauseScope" }
+        reason: { type: [string, "null"] }
+        publication_mode: { type: string, enum: [review, automatic] }
+        dry_run: { type: boolean }
+
+    # ---- status -----------------------------------------------------------
+
+    Status:
+      type: object
+      required: [version, state, reasons, publication_mode, dry_run, sync_policy, scope_notice, policy, paused, bootstrap, queue, candidates, selection, tags, inference, sync]
+      properties:
+        version: { type: string }
+        state:
+          type: string
+          enum: [initializing, ok, degraded]
+          description: "`degraded` keeps the current valid collection while reporting why new work is blocked."
+        reasons:
+          type: array
+          items: { type: string }
+        publication_mode: { type: string, enum: [review, automatic] }
+        dry_run: { type: boolean }
+        sync_policy: { type: string, enum: [exclusive, additive] }
+        scope_notice: { type: string }
+        policy: { $ref: "#/components/schemas/PolicySummary" }
+        paused:
+          type: array
+          items: { $ref: "#/components/schemas/PauseScope" }
+        bootstrap:
+          type: object
+          required: [complete, scan_running]
+          properties:
+            complete: { type: boolean }
+            scan_running: { type: boolean }
+            last_full_scan_at: { type: [string, "null"], format: date-time }
+            last_incremental_scan_at: { type: [string, "null"], format: date-time }
+        queue:
+          type: object
+          required: [pending_ingest, pending_analysis, leased, active_jobs]
+          properties:
+            pending_ingest: { type: integer }
+            pending_analysis: { type: integer }
+            leased: { type: integer }
+            active_jobs: { type: integer }
+            oldest_pending_age_seconds: { type: [integer, "null"], format: int64 }
+        candidates:
+          type: object
+          required: [qualified, by_status]
+          properties:
+            qualified: { type: integer }
+            by_status:
+              type: object
+              additionalProperties: { type: integer }
+        selection: { $ref: "#/components/schemas/SelectionStatus" }
+        tags:
+          type: object
+          required: [candidate, publish]
+          properties:
+            candidate: { $ref: "#/components/schemas/TagBinding" }
+            publish: { $ref: "#/components/schemas/TagBinding" }
+        inference: { $ref: "#/components/schemas/InferenceStatus" }
+        sync:
+          type: object
+          required: [ready, managed_ready]
+          properties:
+            ready: { type: boolean }
+            managed_ready: { type: boolean }
+            last_pass_at: { type: [string, "null"], format: date-time }
+            last_result: { type: [string, "null"] }
+            unknown_outcomes: { type: integer }
+
+    PolicySummary:
+      type: object
+      required: [hash, person_match, person_count, target, rotation_interval_seconds, rotation_fraction, min_quality, architecture, rendition]
+      properties:
+        hash: { type: string }
+        person_match: { type: string, enum: [any, all] }
+        person_count: { type: integer }
+        target: { type: integer }
+        rotation_interval_seconds: { type: integer, format: int64 }
+        rotation_fraction: { type: number }
+        min_quality: { type: number }
+        architecture: { type: string }
+        rendition: { type: string }
+
+    SelectionStatus:
+      type: object
+      required: [target, desired, observed, shortfall, last_epoch, selection_revision, projection_generation, projection_state]
+      properties:
+        target: { type: integer }
+        desired: { type: integer }
+        observed: { type: integer }
+        shortfall: { type: integer }
+        next_rotation_at: { type: [string, "null"], format: date-time }
+        last_epoch: { type: integer, format: int64 }
+        selection_revision: { type: integer, format: int64 }
+        projection_generation: { type: integer, format: int64 }
+        projection_state: { type: string, enum: [idle, projecting, complete, blocked] }
+        active_plan_id: { type: [string, "null"], format: uuid }
+
+    InferenceStatus:
+      type: object
+      required: [enabled, architecture, circuit]
+      properties:
+        enabled: { type: boolean }
+        provider: { type: string }
+        model: { type: string }
+        model_revision: { type: string }
+        architecture: { type: string }
+        circuit: { type: string, enum: [closed, open] }
+        stages:
+          type: array
+          items:
+            type: object
+            required: [name, role, analyzer]
+            properties:
+              name: { type: string }
+              role: { type: string, enum: [required, shadow] }
+              analyzer: { type: string }
+              revision: { type: string }
+
+    # ---- people / candidates ---------------------------------------------
+
+    Person:
+      type: object
+      required: [id, name, is_hidden, configured]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        is_hidden: { type: boolean }
+        configured: { type: boolean, description: Listed in RECOMMEND_PERSON_IDS. }
+
+    PeoplePage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Person" }
+        next_cursor: { type: [string, "null"] }
+
+    Membership:
+      type: object
+      required: [desired, observed]
+      properties:
+        desired: { type: boolean }
+        observed: { type: boolean }
+
+    Candidate:
+      type: object
+      required: [id, status, reason_codes, qualified, selected, matched_people, candidate_tag, publish_tag, immich_url, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/CandidateStatus" }
+        reason_codes:
+          type: array
+          items: { type: string }
+        qualified: { type: boolean }
+        selected: { type: boolean }
+        score: { type: [number, "null"] }
+        quality: { type: [number, "null"] }
+        engagement: { type: [number, "null"] }
+        captured_at: { type: [string, "null"], format: date-time }
+        matched_people:
+          type: array
+          items: { type: string, format: uuid }
+        candidate_tag: { $ref: "#/components/schemas/Membership" }
+        publish_tag: { $ref: "#/components/schemas/Membership" }
+        immich_url: { type: string }
+        decided_at: { type: [string, "null"], format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    CandidatePage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Candidate" }
+        next_cursor: { type: [string, "null"] }
+
+    StageEvidence:
+      type: object
+      required: [stage, role, analyzer, revision, result, reason_codes, created_at, coverage_complete, views]
+      properties:
+        stage: { type: string }
+        role: { type: string, enum: [required, shadow] }
+        analyzer: { type: string }
+        revision: { type: string }
+        result: { $ref: "#/components/schemas/StageResult" }
+        reason_codes:
+          type: array
+          items: { type: string }
+        coverage_complete: { type: boolean }
+        views: { type: integer }
+        created_at: { type: string, format: date-time }
+
+    HistoryEvent:
+      type: object
+      required: [event, at]
+      properties:
+        event: { type: string, enum: [added, removed] }
+        at: { type: string, format: date-time }
+        plan_id: { type: [string, "null"], format: uuid }
+        reason: { type: [string, "null"] }
+
+    CandidateDetail:
+      allOf:
+        - $ref: "#/components/schemas/Candidate"
+        - type: object
+          required: [explanation, stages, history]
+          properties:
+            explanation: { type: string }
+            rendition_digest: { type: [string, "null"] }
+            width: { type: [integer, "null"] }
+            height: { type: [integer, "null"] }
+            stages:
+              type: array
+              items: { $ref: "#/components/schemas/StageEvidence" }
+            history:
+              type: array
+              items: { $ref: "#/components/schemas/HistoryEvent" }
+
+    # ---- tags -------------------------------------------------------------
+
+    TagBinding:
+      type: object
+      required: [role, path, mode, state, desired, observed, missing, unexpected, pending_operations, unknown_operations]
+      properties:
+        role: { type: string, enum: [candidate, publish] }
+        path: { type: string }
+        tag_id: { type: [string, "null"], format: uuid }
+        mode: { type: string, enum: [create, require-existing] }
+        state:
+          type: string
+          enum: [unbound, ok, pending_adoption, missing, renamed, collision, permission_denied]
+        detail: { type: [string, "null"] }
+        desired: { type: integer }
+        observed: { type: integer }
+        missing: { type: integer, description: Desired but not observed. }
+        unexpected: { type: integer, description: Observed but not desired (drift). }
+        pending_operations: { type: integer }
+        unknown_operations: { type: integer }
+        observed_at: { type: [string, "null"], format: date-time }
+
+    AdoptionPreview:
+      type: object
+      required: [role, tag_id, path, etag, existing_members, would_remove, selector_transition_removals]
+      properties:
+        role: { type: string, enum: [candidate, publish] }
+        tag_id: { type: string, format: uuid }
+        path: { type: string }
+        etag: { type: string }
+        existing_members: { type: integer }
+        would_remove: { type: integer, description: Current members that policy would remove after adoption. }
+        sample_remove:
+          type: array
+          maxItems: 20
+          items: { type: string, format: uuid }
+        selector_transition_removals:
+          type: integer
+          description: Tracked frame photos existing sync would remove once only the publish tag selects.
+
+    TagsStatus:
+      type: object
+      required: [candidate, publish, selectors, adoptions]
+      properties:
+        candidate: { $ref: "#/components/schemas/TagBinding" }
+        publish: { $ref: "#/components/schemas/TagBinding" }
+        selectors:
+          type: object
+          required: [immich_tags, favorites, frame_tags, sync_policy]
+          properties:
+            immich_tags:
+              type: array
+              items: { type: string }
+            favorites: { type: boolean }
+            frame_tags: { type: boolean }
+            sync_policy: { type: string, enum: [exclusive, additive] }
+        adoptions:
+          type: array
+          items: { $ref: "#/components/schemas/AdoptionPreview" }
+
+    # ---- plans ------------------------------------------------------------
+
+    PlanChange:
+      type: object
+      required: [asset_id, reason, urgent]
+      properties:
+        asset_id: { type: string, format: uuid }
+        reason: { type: string }
+        urgent: { type: boolean }
+        score: { type: [number, "null"] }
+        pair: { type: [string, "null"], format: uuid, description: Paired replacement (routine rotation). }
+
+    Plan:
+      type: object
+      required: [id, kind, status, epoch, consumes_epoch, policy_hash, base_revision, etag, created_at, target, desired_count, shortfall, adds, removes, warnings, sync_impact]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [initial, rotation, refill, target_change, revocation] }
+        status: { type: string, enum: [preview, approved, projecting, complete, superseded, failed] }
+        epoch: { type: integer, format: int64 }
+        consumes_epoch: { type: boolean }
+        policy_hash: { type: string }
+        base_revision: { type: integer, format: int64 }
+        etag: { type: string }
+        created_at: { type: string, format: date-time }
+        approved_at: { type: [string, "null"], format: date-time }
+        approved_by: { type: [string, "null"] }
+        completed_at: { type: [string, "null"], format: date-time }
+        target: { type: integer }
+        desired_count: { type: integer }
+        shortfall: { type: integer }
+        adds:
+          type: array
+          items: { $ref: "#/components/schemas/PlanChange" }
+        removes:
+          type: array
+          items: { $ref: "#/components/schemas/PlanChange" }
+        warnings:
+          type: array
+          items: { type: string }
+        sync_impact:
+          type: object
+          required: [frames, uploads_expected, deletes_expected]
+          properties:
+            frames: { type: integer }
+            uploads_expected: { type: integer }
+            deletes_expected: { type: integer }
+
+    PlanPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Plan" }
+        next_cursor: { type: [string, "null"] }
+
+    # ---- sync -------------------------------------------------------------
+
+    SyncStatus:
+      type: object
+      required: [ready, managed, frames, unknown_outcomes]
+      properties:
+        ready: { type: boolean }
+        last_pass_at: { type: [string, "null"], format: date-time }
+        last_result: { type: [string, "null"] }
+        managed:
+          type: object
+          required: [enabled, ready, approved, denied, blocked]
+          properties:
+            enabled: { type: boolean }
+            ready: { type: boolean }
+            snapshot_generation: { type: [integer, "null"], format: int64 }
+            snapshot_completed_at: { type: [string, "null"], format: date-time }
+            approved: { type: integer }
+            denied: { type: integer }
+            blocked: { type: integer, description: Managed assets withheld by digest/approval checks. }
+        frames:
+          type: array
+          items:
+            type: object
+            required: [frame_id, tracked, pending_uploads, pending_deletes, retained_pending_replacement]
+            properties:
+              frame_id: { type: string }
+              tracked: { type: integer }
+              pending_uploads: { type: integer }
+              pending_deletes: { type: integer }
+              retained_pending_replacement: { type: integer }
+        unknown_outcomes:
+          type: array
+          items:
+            type: object
+            required: [id, asset_id, frame_id, action, started_at]
+            properties:
+              id: { type: integer, format: int64 }
+              asset_id: { type: string }
+              frame_id: { type: string }
+              action: { type: string, enum: [upload, delete] }
+              started_at: { type: string, format: date-time }
+              detail: { type: [string, "null"] }

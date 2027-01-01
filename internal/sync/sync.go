@@ -21,6 +21,7 @@ import (
 	"github.com/jfroy/immich-skylight/internal/config"
 	"github.com/jfroy/immich-skylight/internal/httpx"
 	"github.com/jfroy/immich-skylight/internal/immich"
+	"github.com/jfroy/immich-skylight/internal/managed"
 	"github.com/jfroy/immich-skylight/internal/metrics"
 	"github.com/jfroy/immich-skylight/internal/skylight"
 	"github.com/jfroy/immich-skylight/internal/state"
@@ -41,8 +42,26 @@ type Syncer struct {
 	// frameTags maps Immich tag ID -> Skylight frame ID for per-frame tags.
 	frameTags map[string]string
 
+	// gate is the recommender's managed publish-tag contract (nil when the
+	// recommender is disabled). With a gate, remote writes are journaled so
+	// unknown outcomes are held rather than replayed.
+	gate   managed.Gate
+	report atomic.Pointer[managed.SyncReport]
+
 	ready   atomic.Bool
 	trigger chan struct{}
+}
+
+// passState carries per-pass managed selection details.
+type passState struct {
+	sel     managed.Selection
+	managed map[string]string // asset -> approved digest (managed source)
+	holds   map[string]map[string]bool
+	blocked int
+	legacy  int
+	desired map[string]map[string]bool
+	// retainedByFrame counts outgoing photos kept until their replacement lands.
+	retainedByFrame map[string]int
 }
 
 // Options for New.
@@ -55,6 +74,8 @@ type Options struct {
 	SkylightBaseURL string
 	// Version is reported in the Immich User-Agent.
 	Version string
+	// Gate connects the recommender's managed publish tag (optional).
+	Gate managed.Gate
 }
 
 // New wires up clients and resolves tags and frames. It fails fast on bad
@@ -64,7 +85,7 @@ func New(ctx context.Context, o Options) (*Syncer, error) {
 	defer span.End()
 
 	cfg := o.Config
-	s := &Syncer{cfg: cfg, st: o.State, log: o.Logger, rec: o.Metrics, trigger: make(chan struct{}, 1)}
+	s := &Syncer{cfg: cfg, st: o.State, log: o.Logger, rec: o.Metrics, trigger: make(chan struct{}, 1), gate: o.Gate}
 	var err error
 
 	s.im, err = immich.New(immich.Options{
@@ -95,7 +116,19 @@ func New(ctx context.Context, o Options) (*Syncer, error) {
 	if _, err := s.im.Me(ctx); err != nil {
 		return nil, fail(span, fmt.Errorf("immich auth check failed: %w", err))
 	}
-	if s.tags, err = s.im.ResolveTags(ctx, cfg.Tags); err != nil {
+	// The managed publish tag is resolved by the recommender (exact ID,
+	// adoption-checked) and consumed only through the gate; resolving it
+	// here by name would bypass the approval guard.
+	selectors := cfg.Tags
+	if s.gate != nil && cfg.Recommend != nil {
+		selectors = nil
+		for _, t := range cfg.Tags {
+			if !strings.EqualFold(t, cfg.Recommend.PublishTag) {
+				selectors = append(selectors, t)
+			}
+		}
+	}
+	if s.tags, err = s.im.ResolveTags(ctx, selectors); err != nil {
 		return nil, fail(span, err)
 	}
 	if err := s.sky.Authenticate(ctx); err != nil {
@@ -185,6 +218,9 @@ func (s *Syncer) setupFrameTags(ctx context.Context, frames []skylight.Frame) er
 			}
 		case have && alive && parentOf(cur.Value) == parentOf(want):
 			// Frame renamed: rename our tag so its photos follow.
+			if !s.remoteWritesAllowed(ctx) {
+				return errBlocked
+			}
 			if err := s.im.RenameTag(ctx, cur.ID, leafOf(want)); err != nil {
 				return fmt.Errorf("renaming frame tag %q -> %q (needs tag.update): %w", cur.Value, want, err)
 			}
@@ -205,6 +241,9 @@ func (s *Syncer) setupFrameTags(ctx context.Context, frames []skylight.Frame) er
 	}
 
 	if len(toUpsert) > 0 {
+		if !s.remoteWritesAllowed(ctx) {
+			return errBlocked
+		}
 		tags, err := s.im.UpsertTags(ctx, toUpsert)
 		if err != nil {
 			return err
@@ -238,6 +277,9 @@ func (s *Syncer) setupFrameTags(ctx context.Context, frames []skylight.Frame) er
 			s.log.WarnContext(ctx, "frame is no longer a target; its tag remains (set PRUNE_FRAME_TAGS=true to delete)",
 				"frame_id", frameID, "tag", cur.Value, "assets", n)
 			continue
+		}
+		if !s.remoteWritesAllowed(ctx) {
+			return errBlocked
 		}
 		if err := s.im.DeleteTag(ctx, cur.ID); err != nil {
 			return fmt.Errorf("pruning frame tag %q (needs tag.delete): %w", cur.Value, err)
@@ -310,15 +352,25 @@ func (s *Syncer) Once(ctx context.Context) (err error) {
 	}()
 	log := s.log
 
-	desired, assets, err := s.desired(ctx)
+	ps := &passState{managed: map[string]string{}}
+	defer func() { s.publishReport(context.WithoutCancel(ctx), ps, err) }()
+	desired, assets, err := s.desired(ctx, ps)
 	if err != nil {
 		return err
 	}
+	ps.desired = desired
 	selected = len(desired)
 
 	tracked, err := s.st.Snapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("reading state: %w", err)
+	}
+	if s.gate != nil {
+		// Unknown remote outcomes hold that asset on that frame: never
+		// replay an upload whose acceptance is unknown.
+		if ps.holds, err = s.st.UnknownSyncHolds(ctx); err != nil {
+			return fmt.Errorf("reading sync journal: %w", err)
+		}
 	}
 
 	// Diff desired (asset -> frames) against tracked (asset -> frame -> msgs).
@@ -332,7 +384,7 @@ func (s *Syncer) Once(ctx context.Context) (err error) {
 		have := tracked[a.ID].Messages
 		var missing []string
 		for _, f := range s.frames {
-			if want[f] && len(have[f]) == 0 {
+			if want[f] && len(have[f]) == 0 && !ps.holds[a.ID][f] {
 				missing = append(missing, f)
 			}
 		}
@@ -349,7 +401,10 @@ func (s *Syncer) Once(ctx context.Context) (err error) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := s.upload(ctx, j.asset, j.frames, tracked[j.asset.ID]); err != nil {
+		if err := s.upload(ctx, j.asset, j.frames, tracked[j.asset.ID], ps); err != nil {
+			if errors.Is(err, errBlocked) {
+				continue
+			}
 			failed++
 			log.WarnContext(ctx, "upload failed", "asset", j.asset.ID, "file", j.asset.OriginalFileName, "err", err)
 			continue
@@ -364,21 +419,24 @@ func (s *Syncer) Once(ctx context.Context) (err error) {
 		if tracked, err = s.st.Snapshot(ctx); err != nil {
 			return fmt.Errorf("re-reading state: %w", err)
 		}
-		removed = s.removeUnselected(ctx, desired, tracked)
+		removed = s.removeUnselected(ctx, desired, tracked, ps)
 	}
 
 	span.SetAttributes(attribute.Int("sent", sent), attribute.Int("failed", failed), attribute.Int("removed", removed))
-	log.InfoContext(ctx, "sync pass done", "sent", sent, "failed", failed, "removed", removed, "took", time.Since(start).Round(time.Millisecond))
+	log.InfoContext(ctx, "sync pass done", "sent", sent, "failed", failed, "removed", removed, "blocked", ps.blocked, "took", time.Since(start).Round(time.Millisecond))
 	if failed > 0 && sent == 0 && len(uploads) > 0 {
 		return fmt.Errorf("all %d uploads failed", failed)
 	}
 	return nil
 }
 
+// errBlocked marks a managed upload withheld by the approval guard.
+var errBlocked = errors.New("managed upload withheld")
+
 // desired computes, for every selected asset, the set of frames it should be
 // on: favorites and IMMICH_TAGS go to all target frames; a per-frame tag adds
 // only its frame. Assets are returned in search order (newest first).
-func (s *Syncer) desired(ctx context.Context) (map[string]map[string]bool, []immich.Asset, error) {
+func (s *Syncer) desired(ctx context.Context, ps *passState) (map[string]map[string]bool, []immich.Asset, error) {
 	desired := map[string]map[string]bool{}
 	var order []immich.Asset
 	add := func(a immich.Asset, frames []string) {
@@ -426,7 +484,69 @@ func (s *Syncer) desired(ctx context.Context) (map[string]map[string]bool, []imm
 	if skippedVideos > 0 {
 		s.log.InfoContext(ctx, "videos selected but INCLUDE_VIDEOS is false; skipping", "count", skippedVideos)
 	}
+	if s.gate != nil {
+		if err := s.managedDesired(ctx, ps, add); err != nil {
+			return nil, nil, err
+		}
+	}
 	return desired, order, nil
+}
+
+// managedDesired adds the managed publish selection: members of the last
+// completed projection whose approval is still current, excluding urgent
+// revocations. Membership observed on the tag but not approved (a manual
+// insertion, or an in-progress projection) is never delivered. Any read
+// failure aborts the pass so no deletion acts on an uncertain selection.
+func (s *Syncer) managedDesired(ctx context.Context, ps *passState, add func(immich.Asset, []string)) error {
+	sel, err := s.gate.Selection(ctx)
+	if err != nil {
+		return fmt.Errorf("reading managed selection: %w", err)
+	}
+	ps.sel = sel
+	if !sel.Ready {
+		return nil
+	}
+	if sel.TagID == "" {
+		// A completed projection without a bound tag is inconsistent: never
+		// let an empty managed selection look authoritative.
+		return errors.New("managed selection is ready but the publish tag is unbound")
+	}
+	found := map[string]immich.Asset{}
+	drift := 0
+	for a, err := range s.im.Assets(ctx, immich.Query{TagIDs: []string{sel.TagID}, IncludeVideo: true}) {
+		if err != nil {
+			return fmt.Errorf("searching managed tag: %w", err)
+		}
+		if _, ok := sel.Approved[a.ID]; ok {
+			found[a.ID] = a
+		} else if _, denied := sel.Denied[a.ID]; !denied {
+			drift++
+		}
+	}
+	if drift > 0 {
+		s.log.InfoContext(ctx, "managed tag has members without current approval; not delivered", "count", drift)
+	}
+	for id, digest := range sel.Approved {
+		a, ok := found[id]
+		if !ok {
+			// Tag removed during an in-progress projection: the completed
+			// snapshot still governs routine delivery.
+			var err error
+			a, err = s.im.AssetInfo(ctx, id)
+			if errors.Is(err, immich.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("reading managed asset %s: %w", id, err)
+			}
+		}
+		if a.Type != "IMAGE" || a.IsTrashed || a.IsOffline || a.IsArchived || (a.Visibility != "" && a.Visibility != "timeline") {
+			continue
+		}
+		ps.managed[id] = digest
+		add(a, s.frames)
+	}
+	return nil
 }
 
 // tagAssetCount counts assets carrying a tag (for diagnostics only).
@@ -441,20 +561,39 @@ func (s *Syncer) tagAssetCount(ctx context.Context, tagID string) (int, error) {
 	return n, nil
 }
 
-func (s *Syncer) upload(ctx context.Context, a immich.Asset, frames []string, existing state.Sent) (err error) {
+func (s *Syncer) upload(ctx context.Context, a immich.Asset, frames []string, existing state.Sent, ps *passState) (err error) {
 	ctx, span := tracer.Start(ctx, "sync.UploadAsset", trace.WithAttributes(
 		attribute.String("asset_id", a.ID), attribute.String("file", a.OriginalFileName),
 		attribute.StringSlice("frame_ids", frames)))
 	defer func() { fail(span, err); span.End() }()
 
-	data, ext, rendition, err := s.fetch(ctx, a)
-	if err != nil {
-		result := "fetch_failed"
-		if errors.Is(err, immich.ErrTooLarge) {
-			result = "too_large"
+	var data []byte
+	var ext, rendition, digest string
+	if approved, ok := ps.managed[a.ID]; ok {
+		data, digest, rendition, err = s.fetchManaged(ctx, a, ps.sel)
+		switch {
+		case err != nil:
+			s.record(ctx, "fetch_failed", rendition, 0)
+			return err
+		case digest != approved:
+			// Changed or fallback rendition: never upload unchecked bytes.
+			ps.blocked++
+			s.record(ctx, "blocked", rendition, 0)
+			s.log.WarnContext(ctx, "managed rendition differs from approved bytes; withheld and queued for reanalysis", "asset", a.ID)
+			s.gate.RequestReanalysis(ctx, a.ID, "digest_mismatch")
+			return errBlocked
 		}
-		s.record(ctx, result, rendition, 0)
-		return err
+		ext = "jpg"
+	} else {
+		data, ext, rendition, err = s.fetch(ctx, a)
+		if err != nil {
+			result := "fetch_failed"
+			if errors.Is(err, immich.ErrTooLarge) {
+				result = "too_large"
+			}
+			s.record(ctx, result, rendition, 0)
+			return err
+		}
 	}
 	span.SetAttributes(attribute.String("rendition", rendition), attribute.String("format", ext), attribute.Int("bytes", len(data)))
 
@@ -467,6 +606,16 @@ func (s *Syncer) upload(ctx context.Context, a immich.Asset, frames []string, ex
 		s.log.InfoContext(ctx, "dry-run: would upload", "asset", a.ID, "file", a.OriginalFileName, "rendition", rendition, "format", ext, "bytes", len(data), "caption", caption)
 		s.record(ctx, "dry_run", rendition, len(data))
 		return nil
+	}
+	if s.gate != nil {
+		err := s.journaledUpload(ctx, a, frames, existing, ext, data, caption, digest, rendition)
+		if errors.Is(err, errBlocked) {
+			ps.blocked++
+		}
+		return err
+	}
+	if !s.remoteWritesAllowed(ctx) {
+		return errBlocked
 	}
 	results, err := s.sky.Upload(ctx, frames, ext, data, caption)
 	if len(results) > 0 {
@@ -538,7 +687,7 @@ func (s *Syncer) fetch(ctx context.Context, a immich.Asset) (data []byte, ext, r
 
 // removeUnselected deletes photos from frames they are no longer desired on
 // (un-favorited / untagged / deleted in Immich, or moved to a different frame).
-func (s *Syncer) removeUnselected(ctx context.Context, desired map[string]map[string]bool, tracked map[string]state.Sent) int {
+func (s *Syncer) removeUnselected(ctx context.Context, desired map[string]map[string]bool, tracked map[string]state.Sent, ps *passState) int {
 	ctx, span := tracer.Start(ctx, "sync.RemoveUnselected")
 	defer span.End()
 
@@ -546,7 +695,7 @@ func (s *Syncer) removeUnselected(ctx context.Context, desired map[string]map[st
 	stale := map[string][]string{} // asset -> frames to drop from state
 	for id, rec := range tracked {
 		for f, ids := range rec.Messages {
-			if desired[id][f] {
+			if desired[id][f] || !s.mayRemove(id, f, desired, tracked, ps) {
 				continue
 			}
 			byFrame[f] = append(byFrame[f], ids...)
@@ -563,6 +712,10 @@ func (s *Syncer) removeUnselected(ctx context.Context, desired map[string]map[st
 	}
 	failedFrames := map[string]bool{}
 	for f, ids := range byFrame {
+		if !s.remoteWritesAllowed(ctx) {
+			failedFrames[f] = true
+			continue
+		}
 		if err := s.sky.Delete(ctx, f, ids); err != nil {
 			s.log.WarnContext(ctx, "removing photos from frame failed", "frame", f, "count", len(ids), "err", err)
 			if s.rec != nil {

@@ -65,6 +65,10 @@ type Config struct {
 	// action) which triggers an immediate sync pass. The request must carry the
 	// secret in the X-Webhook-Secret header.
 	WebhookSecret string
+
+	// Recommend is the recommender configuration; nil unless
+	// RECOMMEND_ENABLED=true. See docs/recommender-design.md.
+	Recommend *Recommend
 }
 
 // Load reads configuration from the environment. Missing required values are
@@ -127,6 +131,12 @@ func Load() (*Config, error) {
 		errs = append(errs, fmt.Errorf("SYNC_INTERVAL must be a positive duration (got %q)", iv))
 	}
 	c.Interval = d
+
+	rec, err := loadRecommend(c)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	c.Recommend = rec
 
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -25,6 +26,12 @@ type Options struct {
 	WebhookSecret string
 	OnWebhook     func()
 	Logger        *slog.Logger
+	// OnArrival, when set (recommender enabled) with WebhookSecret, enables
+	// POST /webhook/recommend. It must durably record the arrival before
+	// returning nil; the handler answers 202 only after that commit.
+	OnArrival func(ctx context.Context, assetID string) error
+	// IsOverloaded classifies OnArrival errors that map to 429.
+	IsOverloaded func(error) bool
 }
 
 // New builds the HTTP server.
@@ -33,6 +40,9 @@ func New(o Options) *http.Server {
 	mux := http.NewServeMux()
 	if o.WebhookSecret != "" {
 		mux.HandleFunc("POST /webhook", webhookHandler(o))
+		if o.OnArrival != nil {
+			mux.HandleFunc("POST /webhook/recommend", recommendWebhookHandler(o))
+		}
 	}
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {

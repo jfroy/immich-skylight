@@ -18,6 +18,7 @@ import (
 	"github.com/jfroy/immich-skylight/internal/config"
 	"github.com/jfroy/immich-skylight/internal/metrics"
 	"github.com/jfroy/immich-skylight/internal/observability"
+	"github.com/jfroy/immich-skylight/internal/recommend"
 	"github.com/jfroy/immich-skylight/internal/server"
 	"github.com/jfroy/immich-skylight/internal/skylight"
 	"github.com/jfroy/immich-skylight/internal/state"
@@ -104,6 +105,19 @@ func run(ctx context.Context, cmd string) error {
 		return fmt.Errorf("registering metrics: %w", err)
 	}
 
+	if cmd == "frames" {
+		// `frames` only reads tokens and the device fingerprint; it must not
+		// take the writer lock held by a running daemon.
+		st, err := state.OpenReadOnly(ctx, cfg.StateFile)
+		if err != nil {
+			if st, err = state.Open(ctx, cfg.StateFile); err != nil {
+				return err
+			}
+		}
+		defer st.Close()
+		return listFrames(ctx, cfg, st, log, rec)
+	}
+
 	st, err := state.Open(ctx, cfg.StateFile)
 	if err != nil {
 		return err
@@ -111,15 +125,21 @@ func run(ctx context.Context, cmd string) error {
 	defer st.Close()
 	log.Info("state opened", "path", cfg.StateFile, "schema_version", st.SchemaVersion)
 
-	if cmd == "frames" {
-		return listFrames(ctx, cfg, st, log, rec)
-	}
-
 	var syncer atomic.Pointer[isync.Syncer]
 	ready := func() bool { return syncer.Load().Ready() }
 
+	// The recommender is constructed without network calls or writes so the
+	// control plane serves health/status while dependencies are down.
+	var rs *recommend.Service
+	if cfg.Recommend != nil {
+		if rs, err = newRecommender(cfg, st, log, registry, rec); err != nil {
+			return err
+		}
+		rs.SetSync(syncView{&syncer})
+	}
+
 	// Start the HTTP listener before setup so liveness works during a slow start.
-	srv := server.New(server.Options{
+	srvOpts := server.Options{
 		Addr: cfg.HTTPAddr, Registry: registry, Ready: ready, Logger: log,
 		WebhookSecret: cfg.WebhookSecret,
 		OnWebhook: func() {
@@ -127,11 +147,16 @@ func run(ctx context.Context, cmd string) error {
 				s.Trigger()
 			}
 		},
-	})
+	}
+	if rs != nil && cmd == "run" {
+		srvOpts.OnArrival = rs.EnqueueArrival
+		srvOpts.IsOverloaded = func(err error) bool { return errors.Is(err, recommend.ErrOverloaded) }
+	}
+	srv := server.New(srvOpts)
 	if cfg.WebhookSecret != "" {
 		log.Info("webhook enabled", "path", "/webhook")
 	}
-	srvErr := make(chan error, 1)
+	srvErr := make(chan error, 3)
 	go func() {
 		log.Info("http listening", "addr", cfg.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -144,8 +169,35 @@ func run(ctx context.Context, cmd string) error {
 		_ = srv.Shutdown(sctx)
 	}()
 
+	if rs != nil && cmd == "run" {
+		ctl, err := newControlServer(cfg, rs, st, log)
+		if err != nil {
+			return err
+		}
+		go func() {
+			log.Info("control API listening", "addr", ctl.Addr, "docs", cfg.Recommend.Control.DocsEnabled)
+			if err := ctl.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				srvErr <- fmt.Errorf("control API: %w", err)
+			}
+		}()
+		defer func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = ctl.Shutdown(sctx)
+		}()
+		go func() {
+			if err := rs.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				srvErr <- err
+			}
+		}()
+	}
+
 	setup := func() (*isync.Syncer, error) {
-		return isync.New(ctx, isync.Options{Config: cfg, State: st, Logger: log, Metrics: rec, Version: version})
+		o := isync.Options{Config: cfg, State: st, Logger: log, Metrics: rec, Version: version}
+		if rs != nil {
+			o.Gate = rs
+		}
+		return isync.New(ctx, o)
 	}
 	var sy *isync.Syncer
 	if cmd == "run" {

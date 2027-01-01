@@ -1,8 +1,10 @@
 package sync
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/jfroy/immich-skylight/internal/config"
+	"github.com/jfroy/immich-skylight/internal/immich"
 	"github.com/jfroy/immich-skylight/internal/metrics"
 	"github.com/jfroy/immich-skylight/internal/skylight"
 	"github.com/jfroy/immich-skylight/internal/state"
@@ -33,6 +36,9 @@ type fakeImmich struct {
 	renames     []string
 	deletedTags []string
 	downloads   int
+	images      map[string][]byte // real thumbnails by asset id (managed tests)
+	version     string            // server version (default 3.2.2)
+	filters     []map[string]any  // search filters received, in order
 }
 
 var extByMime = map[string]string{"image/jpeg": ".jpg", "image/heic": ".heic", "image/x-canon-cr2": ".cr2", "video/mp4": ".mp4"}
@@ -119,23 +125,52 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	})
+	mux.HandleFunc("/api/server/version", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		v := cmp.Or(f.version, "3.2.2")
+		f.mu.Unlock()
+		var n [3]int
+		_, _ = fmt.Sscanf(v, "%d.%d.%d", &n[0], &n[1], &n[2])
+		_ = json.NewEncoder(w).Encode(map[string]int{"major": n[0], "minor": n[1], "patch": n[2]})
+	})
 	mux.HandleFunc("/api/search/metadata", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		// Like Immich >= 3.2: the structured filter and the deprecated flat
+		// fields cannot be mixed, and this fake only speaks the former.
+		for _, flat := range []string{"page", "tagIds", "isFavorite", "withDeleted", "personIds"} {
+			if _, ok := body[flat]; ok {
+				http.Error(w, `{"message":"deprecated field `+flat+`"}`, 400)
+				return
+			}
+		}
+		filter, _ := body["filter"].(map[string]any)
 		f.mu.Lock()
+		f.filters = append(f.filters, filter)
 		items := f.favorites
-		if ids, ok := body["tagIds"].([]any); ok && len(ids) == 1 {
-			if id := ids[0].(string); id == "tag-1" {
-				items = f.tagged
-			} else {
-				items = f.byTag[id]
+		if tags, ok := filter["tagIds"].(map[string]any); ok {
+			// tagIds.any: the union of each tag's assets.
+			items = nil
+			seen := map[any]bool{}
+			anyOf, _ := tags["any"].([]any)
+			for _, id := range anyOf {
+				members := f.byTag[id.(string)]
+				if id == "tag-1" {
+					members = f.tagged
+				}
+				for _, a := range members {
+					if !seen[a["id"]] {
+						seen[a["id"]] = true
+						items = append(items, a)
+					}
+				}
 			}
 		}
 		f.mu.Unlock()
-		if pg, _ := body["page"].(float64); pg > 1 || body["cursor"] != nil {
+		if body["cursor"] != nil {
 			items = nil
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": items, "nextPage": nil}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": items, "nextCursor": nil}})
 	})
 	mux.HandleFunc("/api/assets/", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -162,6 +197,14 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 			}
 			fmt.Fprint(w, "ORIGINAL-"+id)
 		default:
+			f.mu.Lock()
+			img, ok := f.images[id]
+			f.mu.Unlock()
+			if ok {
+				w.Header().Set("Content-Type", "image/jpeg")
+				_, _ = w.Write(img)
+				return
+			}
 			if r.URL.Query().Get("size") == "fullsize" && id == "nofull" {
 				http.Error(w, "not generated", 404)
 				return
@@ -187,6 +230,7 @@ type fakeSkylight struct {
 	expireIn    int
 	revoked     string // bearer token that should be rejected
 	kitchenName string // overrides frame 111 name
+	s3Fail      bool   // presigned PUT fails after the message was created
 }
 
 func (f *fakeSkylight) handler(t *testing.T, self func() string) http.Handler {
@@ -296,6 +340,11 @@ func (f *fakeSkylight) handler(t *testing.T, self func() string) http.Handler {
 		var id int
 		fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/s3/"), "%d", &id)
 		f.mu.Lock()
+		if f.s3Fail {
+			f.mu.Unlock()
+			http.Error(w, "boom", 500)
+			return
+		}
 		if f.uploads == nil {
 			f.uploads = map[int]string{}
 		}
@@ -450,6 +499,74 @@ func TestEndToEnd(t *testing.T) {
 	if rec, _, _ := st2.Get(ctx, "b"); len(rec.Messages["111"]) != 1 {
 		t.Errorf("persisted messages mismatch: %+v", rec)
 	}
+}
+
+func TestTagsMatchAny(t *testing.T) {
+	// IMMICH_TAGS promises that any listed tag qualifies a photo.
+	fi, fs, cfg, st := setup(t, func(c *config.Config) {
+		c.Favorites = false
+		c.Tags = []string{"Family/Skylight", "Family/Other"}
+	})
+	fi.tags = map[string]string{"tag-1": "Family/Skylight", "tag-2": "Family/Other"}
+	fi.tagged = []map[string]any{asset("a", "image/jpeg", "IMAGE")}
+	fi.byTag = map[string][]map[string]any{"tag-2": {asset("b", "image/jpeg", "IMAGE")}}
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fs.uploads) != 2 {
+		t.Errorf("uploads = %v, want a and b", fs.uploads)
+	}
+	if len(fi.filters) != 1 || mustJSON(t, fi.filters[0]["tagIds"]) != `{"any":["tag-1","tag-2"]}` {
+		t.Errorf("search filters = %v", fi.filters)
+	}
+}
+
+func TestUnsupportedImmichChangesNothing(t *testing.T) {
+	// A server older than 3.2 might ignore the structured filter and return
+	// the whole library; sync must not upload or delete anything against it.
+	fi, fs, cfg, st := setup(t, func(c *config.Config) { c.RemoveUnselected = true })
+	fi.favorites = []map[string]any{asset("a", "image/jpeg", "IMAGE")}
+	ctx := context.Background()
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Once(ctx); err != nil || len(fs.uploads) != 1 {
+		t.Fatalf("baseline: %v uploads=%v", err, fs.uploads)
+	}
+
+	fi.mu.Lock()
+	fi.version = "3.1.0"
+	fi.favorites = []map[string]any{asset("x", "image/jpeg", "IMAGE"), asset("y", "image/jpeg", "IMAGE")}
+	fi.mu.Unlock()
+	s2, err := newSyncer(t, cfg, st) // fresh client: no cached version
+	if err != nil {
+		t.Fatal(err)
+	}
+	searches := len(fi.filters)
+	err = s2.Once(ctx)
+	if !errors.Is(err, immich.ErrUnsupportedServer) {
+		t.Errorf("Once on 3.1.0: %v", err)
+	}
+	if len(fs.uploads) != 1 || len(fs.deleted) != 0 || len(fi.filters) != searches {
+		t.Errorf("changes against 3.1.0: uploads=%v deleted=%v searches=%d", fs.uploads, fs.deleted, len(fi.filters)-searches)
+	}
+	if n, _ := st.Count(ctx); n != 1 {
+		t.Errorf("tracked = %d, want 1", n)
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func TestRenditionFallback(t *testing.T) {

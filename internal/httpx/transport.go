@@ -22,19 +22,31 @@ type Metrics interface {
 // Classifier names the logical target of a request for metric labels.
 type Classifier func(*http.Request) string
 
+// DefaultResponseHeaderTimeout bounds how long the default base transport
+// waits for response headers (tests shorten it).
+var DefaultResponseHeaderTimeout = 2 * time.Minute
+
+// DefaultBase returns the default base transport. headerTimeout 0 disables
+// the response-header timeout (for servers that legitimately hold requests,
+// such as a model-pool router loading a model); the client timeout still
+// bounds the whole call.
+func DefaultBase(headerTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+		MaxIdleConns:          20,
+		IdleConnTimeout:       90 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+}
+
 // NewTransport returns a RoundTripper wrapping base (or a sane default) with
 // tracing and metrics.
 func NewTransport(base http.RoundTripper, m Metrics, classify Classifier) http.RoundTripper {
 	if base == nil {
-		base = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 2 * time.Minute,
-			MaxIdleConns:          20,
-			IdleConnTimeout:       90 * time.Second,
-			ForceAttemptHTTP2:     true,
-		}
+		base = DefaultBase(DefaultResponseHeaderTimeout)
 	}
 	if classify == nil {
 		classify = HostClassifier

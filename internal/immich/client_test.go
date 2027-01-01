@@ -152,9 +152,75 @@ func TestRetryRespectsContext(t *testing.T) {
 	}
 }
 
+// searchServer serves /api/server/version as version and everything else
+// with h. versionCalls counts version reads.
+func searchServer(version string, versionCalls *atomic.Int32, h http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/server/version" {
+			if versionCalls != nil {
+				versionCalls.Add(1)
+			}
+			var v [3]int
+			_, _ = fmt.Sscanf(version, "%d.%d.%d", &v[0], &v[1], &v[2])
+			_ = json.NewEncoder(w).Encode(map[string]int{"major": v[0], "minor": v[1], "patch": v[2]})
+			return
+		}
+		h(w, r)
+	})
+}
+
+func TestSearchRequestBody(t *testing.T) {
+	var body map[string]any
+	c, _ := newTestClient(t, searchServer("3.2.2", nil, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": []any{}, "nextCursor": nil}})
+	}))
+	after := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	before := after.Add(time.Hour)
+	q := Query{IsFavorite: true, TagIDs: []string{"t1", "t2"}, PersonIDs: []string{"p1"}, Type: "IMAGE",
+		Visibility: "timeline", UpdatedAfter: after, UpdatedBefore: before, WithPeople: true, Size: 500}
+	if _, err := c.SearchPage(context.Background(), q, "cur"); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"size": 500.0, "withExif": true, "withPeople": true, "cursor": "cur",
+		"filter": map[string]any{
+			"isFavorite": map[string]any{"eq": true},
+			"tagIds":     map[string]any{"any": []any{"t1", "t2"}},
+			"personIds":  map[string]any{"any": []any{"p1"}},
+			"type":       map[string]any{"eq": "IMAGE"},
+			"visibility": map[string]any{"eq": "timeline"},
+			"updatedAt":  map[string]any{"gte": "2026-09-01T12:00:00Z", "lte": "2026-09-01T13:00:00Z"},
+			"trashedAt":  map[string]any{"eq": nil},
+		},
+	}
+	if got, _ := json.Marshal(body); string(got) != mustJSON(t, want) {
+		t.Errorf("body\n got %s\nwant %s", got, mustJSON(t, want))
+	}
+
+	// A zero Query sends only the trash filter and defaults; no cursor on the first page.
+	body = nil
+	if _, err := c.SearchPage(context.Background(), Query{}, ""); err != nil {
+		t.Fatal(err)
+	}
+	want = map[string]any{"size": 1000.0, "withExif": true, "filter": map[string]any{"trashedAt": map[string]any{"eq": nil}}}
+	if got, _ := json.Marshal(body); string(got) != mustJSON(t, want) {
+		t.Errorf("zero query body\n got %s\nwant %s", got, mustJSON(t, want))
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestAssetsCursorPagination(t *testing.T) {
 	var bodies []map[string]any
-	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c, _ := newTestClient(t, searchServer("3.2.0", nil, func(w http.ResponseWriter, r *http.Request) {
 		var b map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		bodies = append(bodies, b)
@@ -173,32 +239,77 @@ func TestAssetsCursorPagination(t *testing.T) {
 	if ids := idsOf(got); ids != "a,b" { // video + trashed filtered
 		t.Errorf("ids = %s", ids)
 	}
-	if len(bodies) != 2 || bodies[0]["isFavorite"] != true || bodies[1]["cursor"] != "c2" || bodies[1]["page"] != nil {
+	if len(bodies) != 2 || bodies[0]["cursor"] != nil || bodies[1]["cursor"] != "c2" {
 		t.Errorf("request bodies = %v", bodies)
+	}
+	for _, b := range bodies {
+		for _, legacy := range []string{"page", "isFavorite", "withDeleted", "tagIds"} {
+			if _, ok := b[legacy]; ok {
+				t.Errorf("deprecated field %q sent: %v", legacy, b)
+			}
+		}
 	}
 }
 
-func TestAssetsLegacyPagePagination(t *testing.T) {
-	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var b map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&b)
-		page, _ := b["page"].(float64)
-		items := []map[string]any{{"id": fmt.Sprintf("p%d", int(page)), "type": "IMAGE"}}
-		var next any = fmt.Sprint(int(page) + 1)
-		if page == 3 {
-			next = nil
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": items, "nextPage": next}})
+func TestSearchRejectsOldServer(t *testing.T) {
+	var searches atomic.Int32
+	c, _ := newTestClient(t, searchServer("3.1.4", nil, func(w http.ResponseWriter, r *http.Request) {
+		searches.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": []map[string]any{{"id": "x", "type": "IMAGE"}}}})
 	}))
-	got, err := Collect(c.Assets(context.Background(), Query{TagIDs: []string{"t"}, IncludeVideo: true}))
-	if err != nil || idsOf(got) != "p1,p2,p3" {
-		t.Errorf("legacy pagination: %v %s", err, idsOf(got))
+	_, err := c.SearchPage(context.Background(), Query{}, "")
+	if !errors.Is(err, ErrUnsupportedServer) || !strings.Contains(err.Error(), "3.1.4") {
+		t.Errorf("SearchPage on 3.1.4: %v", err)
+	}
+	got, err := Collect(c.Assets(context.Background(), Query{TagIDs: []string{"t"}}))
+	if !errors.Is(err, ErrUnsupportedServer) || len(got) != 0 {
+		t.Errorf("Assets on 3.1.4: %v %v", got, err)
+	}
+	if _, err := c.TagMembers(context.Background(), "t"); !errors.Is(err, ErrUnsupportedServer) {
+		t.Errorf("TagMembers on 3.1.4: %v", err)
+	}
+	if n := searches.Load(); n != 0 {
+		t.Errorf("%d searches sent to an unsupported server", n)
+	}
+}
+
+func TestSearchVersionCheckedOnce(t *testing.T) {
+	var versions atomic.Int32
+	c, _ := newTestClient(t, searchServer("4.0.0", &versions, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": []any{}}})
+	}))
+	for range 3 {
+		if _, err := Collect(c.Assets(context.Background(), Query{})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := versions.Load(); n != 1 {
+		t.Errorf("version read %d times, want 1", n)
+	}
+}
+
+func TestSearchRechecksUnsupportedServer(t *testing.T) {
+	// An old server is not cached as final: upgrading Immich recovers
+	// without restarting the daemon.
+	var version atomic.Value
+	version.Store("3.1.0")
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		searchServer(version.Load().(string), nil, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": []any{}}})
+		}).ServeHTTP(w, r)
+	}))
+	if _, err := c.SearchPage(context.Background(), Query{}, ""); !errors.Is(err, ErrUnsupportedServer) {
+		t.Fatalf("3.1.0: %v", err)
+	}
+	version.Store("3.2.0")
+	if _, err := c.SearchPage(context.Background(), Query{}, ""); err != nil {
+		t.Errorf("after upgrade: %v", err)
 	}
 }
 
 func TestAssetsEarlyBreakAndError(t *testing.T) {
 	var calls atomic.Int32
-	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c, _ := newTestClient(t, searchServer("3.2.0", nil, func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) > 1 {
 			http.Error(w, `{"message":"kaboom"}`, 400)
 			return

@@ -1,0 +1,8 @@
+{
+  "version": "example",
+  "_note": "Private, consented, rights-reviewed labels live OUTSIDE git. Categories match reason codes: visible_genitals, sexual_activity, license_plate, screenshot, document, advertisement, poster_billboard, commercial_subject.",
+  "items": [
+    {"asset_id": "00000000-0000-4000-8000-000000000001", "expected": {"license_plate": "present", "screenshot": "absent"}, "eligible": false},
+    {"asset_id": "00000000-0000-4000-8000-000000000002", "expected": {"license_plate": "absent", "document": "absent"}, "eligible": true}
+  ]
+}

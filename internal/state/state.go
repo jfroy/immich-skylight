@@ -46,13 +46,23 @@ type State struct {
 	// SchemaVersion is the migration version in effect after Open.
 	SchemaVersion uint
 
-	db *sql.DB
+	db   *sql.DB
+	lock *os.File
 }
+
+// ErrLocked reports that another process holds the database writer lock.
+var ErrLocked = errors.New("state database is locked by another process (only one writer may run; use the live control API instead of a second process)")
 
 // Open opens (creating if needed) the database at path and applies any
 // pending schema migrations.
 func Open(ctx context.Context, path string) (*State, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	// Exclude a second writer before touching the schema: one SQL connection
+	// per process does not stop another process from migrating or writing.
+	lock, err := acquireWriterLock(path + ".lock")
+	if err != nil {
 		return nil, err
 	}
 	// Pragmas are connection-scoped in modernc.org/sqlite, so set them on the
@@ -64,6 +74,7 @@ func Open(ctx context.Context, path string) (*State, error) {
 		"&_pragma=foreign_keys(1)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
+		lock.Close()
 		return nil, fmt.Errorf("opening state db: %w", err)
 	}
 	// SQLite has a single writer; one connection keeps behavior predictable.
@@ -72,20 +83,51 @@ func Open(ctx context.Context, path string) (*State, error) {
 	version, err := Migrate(db)
 	if err != nil {
 		db.Close()
+		lock.Close()
 		return nil, err
 	}
-	s := &State{db: db, SchemaVersion: version}
+	s := &State{db: db, SchemaVersion: version, lock: lock}
 
 	if s.Fingerprint, err = s.meta(ctx, "device_fingerprint"); err != nil {
-		db.Close()
+		s.Close()
 		return nil, err
 	}
 	if s.Fingerprint == "" {
 		s.Fingerprint = newUUID()
 		if err := s.setMeta(ctx, "device_fingerprint", s.Fingerprint); err != nil {
-			db.Close()
+			s.Close()
 			return nil, err
 		}
+	}
+	// Anything in flight when the previous process stopped has an unknown
+	// remote outcome; never replay it blindly.
+	if err := s.markInFlightUnknown(ctx); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// OpenReadOnly opens an existing database for reading without taking the
+// writer lock or applying migrations (e.g. the `frames` command while the
+// daemon runs). It fails if the database does not exist.
+func OpenReadOnly(ctx context.Context, path string) (*State, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, fmt.Errorf("opening state db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	s := &State{db: db}
+	if s.Fingerprint, err = s.meta(ctx, "device_fingerprint"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if s.Fingerprint == "" {
+		db.Close()
+		return nil, errors.New("state database has no device fingerprint yet")
 	}
 	return s, nil
 }
@@ -118,8 +160,15 @@ func Migrate(db *sql.DB) (uint, error) {
 	return v, nil
 }
 
-// Close closes the database.
-func (s *State) Close() error { return s.db.Close() }
+// Close closes the database and releases the writer lock.
+func (s *State) Close() error {
+	err := s.db.Close()
+	if s.lock != nil {
+		_ = s.lock.Close()
+		s.lock = nil
+	}
+	return err
+}
 
 // Has reports whether an asset has been sent.
 func (s *State) Has(ctx context.Context, assetID string) (bool, error) {
