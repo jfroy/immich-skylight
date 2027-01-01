@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/jfroy/immich-skylight/compare/v0.3.0...v0.3.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **sync:** space out passes triggered by webhooks ([41e86cf](https://github.com/jfroy/immich-skylight/commit/41e86cfa6ad4e8cad2437dca0d0184916dc1a8b6))
+
 ## [0.3.0](https://github.com/jfroy/immich-skylight/compare/v0.2.1...v0.3.0) (2027-01-01)
 
 
