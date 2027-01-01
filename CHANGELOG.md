@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.0](https://github.com/jfroy/immich-skylight/compare/v0.2.1...v0.3.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* Immich 4.0 or later is required.
+
+### Features
+
+* add photo recommender and require Immich 4.0 ([#29](https://github.com/jfroy/immich-skylight/issues/29)) ([502c0ec](https://github.com/jfroy/immich-skylight/commit/502c0ec4a80d9180374116a68e71c4e633dc1e3b))
+* **recommender:** send all inference through a LiteLLM gateway ([#34](https://github.com/jfroy/immich-skylight/issues/34)) ([718c808](https://github.com/jfroy/immich-skylight/commit/718c80894a711a0c621355351a58a2725f019eb0))
+
+
+### Bug Fixes
+
+* **deploy:** run vLLM 0.36.0 and keep the VLM's JSON compact ([#35](https://github.com/jfroy/immich-skylight/issues/35)) ([a5c6847](https://github.com/jfroy/immich-skylight/commit/a5c6847ab4cd82b00e11bac6633466ce475e954b))
+* **deps:** update module golang.org/x/image to v0.49.0 ([#32](https://github.com/jfroy/immich-skylight/issues/32)) ([d1b30fe](https://github.com/jfroy/immich-skylight/commit/d1b30fe3b305590a25690f64ea8f57b908409fef))
+
 ## [0.2.1](https://github.com/jfroy/immich-skylight/compare/v0.2.0...v0.2.1) (2026-12-21)
 
 
