@@ -112,6 +112,15 @@ results do not contain enough metadata. Extend our asset subset with recognized
 people IDs, visibility, update timestamps, dimensions, and stack information where
 supported. Request only images and apply explicit local validation as well.
 
+Search results never include stack membership. A scan therefore searches each person
+twice: first with `withStacked: false`, then without it. Assets that only the second
+search returns belong to a stack, and the scan reads their details to skip secondary
+members.
+
+Immich answers a read of a missing or inaccessible entity with 400 (`Not found or no …
+access`), not 404; the client maps both to `ErrNotFound`. 403 means the API key lacks a
+permission. That says nothing about the photo, so it never withdraws one.
+
 Query separately per configured person and union results for `any`; for `all`, query
 one configured person and verify the full required set locally. This keeps scan
 checkpoints per person and never relies on server-side Boolean semantics for the
@@ -297,8 +306,8 @@ invalidate the relevant cache; never silently substitute a model or route.
 | Service / proposed model | Recommendation and fit | Integration / caveats |
 |---|---|---|
 | OpenAI API: `gpt-4.1-mini-2025-04-14` | **Recommended first cloud baseline** for straightforward non-reasoning vision + structured output, fitting the first adapter | Pin the snapshot. This is an integration baseline, not a claim it is the newest or safest model. Image tokens follow model-specific patch rules. [O1–O3] |
-| Paid Gemini Developer API: `gemini-2.5-flash-lite` | **Recommended challenger** for high-volume classification; promote only if safety/content recall meets the evaluation bar | Vision and structured output supported. Prefer a native Gemini adapter for token counting, usage metadata, thinking controls, and Batch; test compatibility mode separately. Use the paid service, not the free tier, for family images. [G2–G3] |
-| Paid Gemini Developer API: `gemini-2.5-flash` | Proposed escalation/comparison model when Flash-Lite is inconclusive | Disable or bound thinking where supported; measure whether escalation actually improves decisions. |
+| Gemini Developer API: `gemini-2.5-flash-lite` | **Recommended challenger** for high-volume classification; promote only if safety/content recall meets the evaluation bar | Vision and structured output supported. Prefer a native Gemini adapter for token counting, usage metadata, thinking controls, and Batch; test compatibility mode separately. For family images, use a service tier whose terms exclude training on submitted data. [G2–G3] |
+| Gemini Developer API: `gemini-2.5-flash` | Proposed escalation/comparison model when Flash-Lite is inconclusive | Disable or bound thinking where supported; measure whether escalation actually improves decisions. |
 | Anthropic API: `claude-haiku-4-5-20251001` | Viable independent cloud comparison or optional second opinion | Requires native Messages adapter or a tested gateway. Validate vision/schema behavior, refusals, and image-token estimation. [A2] |
 | OpenRouter routing to an explicitly selected model above | Optional **managed gateway**; not another model | Pin allowed upstream provider/model, disable unapproved fallback, verify vision/schema support and data retention. Adds a processor of private images. |
 | Self-hosted vLLM: `Qwen/Qwen3-VL-8B-Instruct` (or its FP8 checkpoint on supported hardware) | **Recommended local starting point** when privacy or existing GPU capacity matters | OpenAI-compatible serving; pin weights, quantization, runtime, chat template, and processor. JSON-schema enforcement is a serving feature, not a safety guarantee. [L1–L2] |
@@ -489,7 +498,9 @@ namespace and invalidate explicitly when the operator changes the deployment.
 A policy hash separately covers people matching, safety requirements, content
 exclusions, thresholds, weights, and diversity constraints. Rescore cached observations
 for score changes; new safety/content questions or model/prompt/image changes require
-new analysis. The policy hash also covers the architecture profile, required versus
+new analysis. At startup the daemon queues every qualified photo that has no decision
+under the current policy. Photos keep their approval while only scoring changed; a new
+analysis identity withdraws it first. The policy hash also covers the architecture profile, required versus
 shadow stages, capability coverage, label mapping, and detector thresholds. Stage
 observations have independent cache keys; aggregate approval requires current passing
 evidence from every required stage. The content-exclusion fields require schema/prompt
@@ -696,8 +707,12 @@ wall-clock streak without progress. It counts from the start of the first call t
 wait, so time the router held that request counts too, and all workers share it. Any
 completed call ends the streak. Past the allowance, the remaining items defer
 (`deferred_swap`) without using an attempt; a phase that made no progress at all
-reports degraded `inference_wait` status. An open circuit breaker also defers items
-rather than failing them.
+reports degraded `inference_wait` status.
+
+**Outages.** The guard and the VLM each have a circuit breaker, so a working analyzer
+cannot hide an outage of the other. While either is open, no batch starts and items
+defer (`deferred_circuit`) without using an attempt. The failure that opens a breaker
+also defers its item: an outage must not park photos in review.
 
 **Deadline and leases.** Work leases last `INFERENCE_BATCH_TIMEOUT` (default 1 h).
 Items unfinished at the deadline are deferred, not failed. A call that completed before
@@ -720,7 +735,11 @@ chunks start only inside a window; a running batch finishes, bounded by the batc
 timeout. Unset means always. Outside the window an analysis job is `deferred` with code
 `deferred_window` and resumes at the next window start. A job whose chunk deferred on
 waits is `deferred` with code `deferred_swap` and stops there instead of retrying every
-remaining chunk.
+remaining chunk. Jobs also defer while analysis is paused (`deferred_paused`) or a
+breaker is open (`deferred_circuit`).
+
+**Job lanes.** Analysis jobs, scans, and all other jobs run in three independent lanes,
+one job at a time in each, so a long analysis does not hold up a plan.
 
 **Throughput.** About 5 s per photo at concurrency 4, so about 1,400 photos per two
 window-hours. An initial backlog of about 10k photos takes about a week.
@@ -730,7 +749,7 @@ scales the resident member to zero after `reclaimAfter` (5 min).
 
 **Metrics:** `immich_skylight_recommend_batch_items_total`, `batch_phase_seconds` (a
 GPU-time proxy), `batch_swap_wait_seconds_total` and `batch_deferred_total`, labeled by
-phase.
+phase (`prepare` covers downloads and the batch memory limit).
 
 With a cloud VLM there are no swaps, and phases are only an ordering.
 
@@ -767,8 +786,7 @@ is Kubernetes-only.
 - No dev-mode endpoints: vLLM runs without `VLLM_SERVER_DEV_MODE`.
 - Images pinned by digest; weights pinned by commit and served-name suffix. No Hugging
   Face token is needed (both repositories are ungated).
-- Photos stay in the cluster. The cloud path needs explicit configuration, and spend
-  limits for it live in the gateway.
+- Photos stay in the cluster. The cloud path needs explicit configuration.
 
 #### Not in scope
 
@@ -1139,7 +1157,7 @@ to configured destinations and reject cross-origin redirects. Bound decoded pixe
 image bytes, views per asset, response bytes/tokens, timeouts, retries, queued jobs,
 and concurrent calls. Retry 429/5xx/network failures with jitter and `Retry-After`;
 do not endlessly retry auth/model configuration errors. Open a circuit breaker on
-sustained provider failure and retain pending work. Rate and spend limits belong to the
+sustained provider failure and retain pending work. Rate limits belong to the
 inference endpoint or a gateway in front of it (for example LiteLLM), not the daemon;
 the daemon waits out their throttling (`429` + `Retry-After`) without counting it as a
 failed attempt.

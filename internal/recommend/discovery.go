@@ -126,6 +126,7 @@ func (s *Service) record(ctx context.Context, m state.AssetMetadata, gen int64) 
 // scanCursor is a resumable scan checkpoint.
 type scanCursor struct {
 	Person    int    `json:"person"`
+	Stacked   bool   `json:"stacked"`
 	Page      string `json:"page"`
 	Seen      int    `json:"seen"`
 	Qualified int    `json:"qualified"`
@@ -186,9 +187,14 @@ func (s *Service) scan(ctx context.Context, kind, opID string, progress func(sca
 	if s.rc.PersonMatch == config.MatchAll {
 		people = people[:1] // query one person, verify the full set locally
 	}
+	// Search results never say whether an asset is stacked, and only the
+	// primary of a stack qualifies. Each person is therefore searched twice:
+	// first for unstacked assets, recorded as returned, then for all assets,
+	// where whatever the first search did not return needs a detail read.
+	recorded := map[string]bool{}
 	var cur scanCursor
 	for cur.Person < len(people) {
-		q := immich.Query{PersonIDs: []string{people[cur.Person]}, Type: "IMAGE", Visibility: "timeline", WithPeople: true, Size: 500}
+		q := immich.Query{PersonIDs: []string{people[cur.Person]}, Type: "IMAGE", Visibility: "timeline", WithPeople: true, Size: 500, Unstacked: !cur.Stacked}
 		if kind == "incremental" {
 			q.UpdatedAfter, q.UpdatedBefore = sc.LowerBound, sc.UpperBound
 		}
@@ -197,14 +203,30 @@ func (s *Service) scan(ctx context.Context, kind, opID string, progress func(sca
 			return fail(fmt.Errorf("searching person %d: %w", cur.Person, err))
 		}
 		for _, a := range page.Items {
-			if a.People == nil {
-				// Search omitted people: read the detail rather than guess.
-				if full, err := s.im.AssetInfo(ctx, a.ID); err == nil {
-					a = full
-				}
+			if recorded[a.ID] {
+				continue
 			}
-			m := s.metadataGate(a)
-			r, err := s.record(ctx, m, sc.Generation)
+			if cur.Stacked || a.People == nil {
+				full, err := s.im.AssetInfo(ctx, a.ID)
+				switch {
+				case errors.Is(err, immich.ErrNotFound):
+					continue // deleted since the search
+				case ctx.Err() != nil:
+					return fail(ctx.Err())
+				case err != nil:
+					// One unreadable asset must not fail the scan: the ingest
+					// queue retries it with backoff.
+					s.log.Warn("reading asset detail; queued for retry", "asset", a.ID, "err", err)
+					now := s.now()
+					if err := s.st.EnqueueWork(ctx, a.ID, state.WorkIngest, now.Add(time.Minute), now); err != nil {
+						return fail(err)
+					}
+					continue
+				}
+				a = full
+			}
+			recorded[a.ID] = true
+			r, err := s.record(ctx, s.metadataGate(a), sc.Generation)
 			if err != nil {
 				return fail(err)
 			}
@@ -215,7 +237,10 @@ func (s *Service) scan(ctx context.Context, kind, opID string, progress func(sca
 		}
 		cur.Page = page.Next
 		if cur.Page == "" {
-			cur.Person++
+			if cur.Stacked {
+				cur.Person++
+			}
+			cur.Stacked = !cur.Stacked
 		}
 		cur.Seen, cur.Qualified = res.Seen, res.Qualified
 		cb, _ := json.Marshal(cur)
@@ -273,11 +298,12 @@ func (s *Service) scan(ctx context.Context, kind, opID string, progress func(sca
 }
 
 // refreshAsset re-reads one asset authoritatively and records it. It
-// returns whether the asset is metadata-qualified. A 404 marks it
-// unavailable; other errors leave the record untouched.
+// returns whether the asset is metadata-qualified. A missing asset is marked
+// unavailable; other errors leave the record untouched. That includes 403,
+// which means the API key lacks asset.read and says nothing about the asset.
 func (s *Service) refreshAsset(ctx context.Context, id string, gen int64) (bool, error) {
 	a, err := s.im.AssetInfo(ctx, id)
-	if errors.Is(err, immich.ErrNotFound) || errors.Is(err, immich.ErrForbidden) {
+	if errors.Is(err, immich.ErrNotFound) {
 		return false, s.st.MarkAssetUnavailable(ctx, id, "not_found", s.now())
 	}
 	if err != nil {
@@ -386,7 +412,7 @@ func (s *Service) ingestOne(ctx context.Context, w state.Work) {
 	now := s.now()
 	a, err := s.im.AssetInfo(ctx, w.AssetID)
 	switch {
-	case errors.Is(err, immich.ErrNotFound) || errors.Is(err, immich.ErrForbidden):
+	case errors.Is(err, immich.ErrNotFound):
 		if _, gerr := s.st.GetAsset(ctx, w.AssetID); gerr == nil {
 			_ = s.st.MarkAssetUnavailable(ctx, w.AssetID, "not_found", now)
 		}
@@ -442,13 +468,17 @@ func (s *Service) revalidateSelection(ctx context.Context) {
 		ids[id] = true
 	}
 	gen := s.currentGeneration(ctx)
+	failed, lastErr := 0, error(nil)
 	for id := range ids {
 		if ctx.Err() != nil {
 			return
 		}
 		if _, err := s.refreshAsset(ctx, id, gen); err != nil {
-			s.log.Debug("revalidating selected asset", "asset", id, "err", err)
+			failed, lastErr = failed+1, err
 		}
+	}
+	if failed > 0 {
+		s.log.Warn("could not revalidate selected assets; retrying next pass", "failed", failed, "of", len(ids), "err", lastErr)
 	}
 }
 

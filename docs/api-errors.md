@@ -33,5 +33,7 @@ links here.
 Job failures use the same codes in `error.code` of the job resource, plus
 `canceled` and `error`. A job in status `deferred` resumes automatically and reports
 why: `deferred_window` (outside `INFERENCE_ANALYSIS_WINDOW`; resumes at the next
-window) or `deferred_swap` (the local model pool did not load, or gateway throttling
-did not clear, within `INFERENCE_SWAP_WAIT`).
+window), `deferred_swap` (the local model pool did not load, or gateway throttling
+did not clear, within `INFERENCE_SWAP_WAIT`), `deferred_capacity` (the batch memory
+limit was reached), `deferred_circuit` (an analyzer is failing and its circuit breaker
+is open) or `deferred_paused` (analysis is paused).

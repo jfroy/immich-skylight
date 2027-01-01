@@ -30,7 +30,10 @@ Un-favorite it → optionally removed from the frame.
    handles HEIC/RAW conversion and is plenty for a frame's display. `fullsize` and
    `original` are available; anything Skylight can't accept, or anything over
    `MAX_UPLOAD_BYTES`, falls back to the next smaller rendition. Videos (opt-in, Frame
-   Plus only) use Immich's transcoded playback file, falling back to the original.
+   Plus only) use Immich's transcoded playback file, falling back to the original. An
+   asset with no rendition under the limit is skipped with one warning; the pass still
+   succeeds. For videos this usually means Immich made no transcode: enable transcoding
+   (Administration → Video Transcoding) or limit its bitrate.
 3. **Upload** – via [go-skylight](https://github.com/sebrandon1/go-skylight): headless
    OAuth login with your email/password, `POST /api/upload_url` for a pre-signed URL,
    then a direct `PUT` of the bytes. This daemon owns the credential lifecycle: refresh
@@ -47,7 +50,9 @@ Un-favorite it → optionally removed from the frame.
    (`POST /api/v1/sync/unknown-outcomes/{id}/resolve`).
 5. **Reverse sync** (optional, `REMOVE_UNSELECTED=true`) – photos no longer
    favorited/tagged in Immich are deleted from the frame(s) they are no longer selected
-   for, so re-tagging a photo from one frame's tag to another's moves it.
+   for, so re-tagging a photo from one frame's tag to another's moves it. If a selected
+   tag itself is deleted in Immich, passes fail and remove nothing until the tag exists
+   again.
 6. **Push** (optional) – an Immich Workflow with the *Asset Tagged* trigger and the
    *Webhook* action can `POST` to `/webhook` so new photos land within seconds instead
    of waiting for the next poll. See [Instant sync](#instant-sync-with-immich-workflows).
@@ -158,7 +163,7 @@ All configuration is via environment variables.
 | `IMMICH_TAGS` | — | Comma-separated tag names or full paths (`Skylight`, `Family/Skylight`). Case-insensitive. Any listed tag qualifies (a photo needs only one of them), including photos carrying a child tag. |
 | `IMMICH_IMAGE_SOURCE` | `preview` | `preview` (~1440px JPEG), `fullsize`, or `original`. Falls back down the chain if unavailable/unsupported. |
 | `INCLUDE_VIDEOS` | `false` | Also send videos. Requires Skylight **Frame Plus**. Immich's transcoded playback (H.264 MP4) is preferred over the original since it is usually far smaller. |
-| `MAX_UPLOAD_BYTES` | `25M` | Cap per upload (Skylight's documented limit). Accepts `K`/`M`/`G` suffixes. A rendition over the cap falls through to the next smaller one (`original → fullsize → preview`, `playback → original`); if none fits the asset is skipped with a warning and counted as `too_large`. |
+| `MAX_UPLOAD_BYTES` | `25M` | Cap per upload (Skylight's documented limit). Accepts `K`/`M`/`G` suffixes. A rendition over the cap falls through to the next smaller one (`original → fullsize → preview`, `playback → original`); if none fits the asset is skipped with a warning (once per run) and counted as `too_large`, not as a failure. |
 | `PRUNE_FRAME_TAGS` | `false` | Delete a frame's tag from Immich once the frame is no longer a sync target. Needs `tag.delete`. |
 | `IMMICH_FRAME_TAG_TEMPLATE` | `Skylight/{{ .Name }}` | Go `text/template` rendered per target frame (`.Name`, `.ID`) giving an Immich tag path; assets with that tag go only to that frame. The tags are created at startup. Set empty to disable. |
 | `SKYLIGHT_EMAIL` / `SKYLIGHT_PASSWORD` | — | Your Skylight account. **Required.** |
@@ -267,10 +272,10 @@ picked up on the next poll.
 | `run` | Daemon: sync every `SYNC_INTERVAL` until SIGINT/SIGTERM. |
 | `sync` | Single pass, then exit (for cron). |
 | `frames` | Log in and print frame IDs/names. Only needs `SKYLIGHT_EMAIL`/`SKYLIGHT_PASSWORD`; read-only (safe while the daemon runs). |
+| `version` | Print version/commit/date. |
 
 Only one process may write `state.db` (an OS lock enforces it): run `sync` only when the
 daemon is stopped. Recommender operations have no subcommands; use the control API.
-| `version` | Print version/commit/date. |
 
 ## Notes
 
@@ -284,6 +289,7 @@ daemon is stopped. Recommender operations have no subcommands; use the control A
 - If Skylight changes its login flow, `frames`/`run` will fail at "skylight login";
   check for a newer [go-skylight](https://github.com/sebrandon1/go-skylight) and bump it
   (`go get github.com/sebrandon1/go-skylight@main`). Renovate is configured to propose this.
+  Its `v1.0.0` tag is older than the `v0.2.x` releases, so do not use `@latest`.
 - Readiness (`/readyz`) turns green only after Immich and Skylight auth and frame
   resolution succeed, so a bad secret shows up as a never-ready pod rather than a crash loop.
 
@@ -330,7 +336,7 @@ quiet UTC hours. Until LLMKube can reclaim an idle pool to zero, scale the resid
 model down after a sweep (`kubectl scale inferenceservice/skylight-vlm --replicas=0`).
 
 **Remote inference:** `INFERENCE_PROVIDER=openai-compatible` calls an OpenAI-compatible
-endpoint; rate and spend limits belong to the endpoint or an inference gateway in front
+endpoint; rate limits belong to the endpoint or an inference gateway in front
 of it (for example LiteLLM). Remote inference sends sanitized pixels only (no names,
 IDs, EXIF or filenames), but a photo later rejected for nudity may already have been
 sent.

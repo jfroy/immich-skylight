@@ -3,12 +3,15 @@ package recommend
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/jfroy/immich-skylight/internal/config"
 	"github.com/jfroy/immich-skylight/internal/state"
 )
+
+var asyncKinds = slices.Concat(jobLanes...)
 
 func (h *harness) runJobs(t *testing.T) {
 	t.Helper()

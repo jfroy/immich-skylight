@@ -17,7 +17,7 @@ import (
 )
 
 // CodeSwapping marks a local model pool that is loading another model: wait
-// and retry the same request; never billed, never a failure.
+// and retry the same request; it is not a failure.
 const CodeSwapping = "swapping"
 
 // guardSystemPrompt is Shieldstral's fixed system prompt (model card).

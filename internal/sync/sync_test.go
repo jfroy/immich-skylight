@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -65,11 +66,11 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if _, ok := f.tags[id]; !ok {
-			http.Error(w, "no such tag", 404)
+			http.Error(w, `{"message":"Not found or no tag.update access","statusCode":400}`, 400)
 			return
 		}
 		switch r.Method {
-		case http.MethodPut:
+		case http.MethodPatch:
 			var body struct {
 				Name string `json:"name"`
 			}
@@ -184,6 +185,10 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 				http.Error(w, "no playback", 404)
 				return
 			}
+			if id == "broken" {
+				http.Error(w, "disk error", 400)
+				return
+			}
 			w.Header().Set("Content-Type", "video/mp4")
 			fmt.Fprint(w, "PLAYBACK-"+id)
 		case strings.HasSuffix(r.URL.Path, "/original") && strings.HasPrefix(id, "big"):
@@ -270,7 +275,8 @@ func (f *fakeSkylight) handler(t *testing.T, self func() string) http.Handler {
 			}
 			f.logins++
 		case "refresh_token":
-			if r.Form.Get("refresh_token") != "R1" {
+			// Refresh tokens are single-use.
+			if r.Form.Get("refresh_token") != fmt.Sprintf("R%d", f.logins+f.refresh) {
 				http.Error(w, "bad refresh", 400)
 				return
 			}
@@ -280,7 +286,7 @@ func (f *fakeSkylight) handler(t *testing.T, self func() string) http.Handler {
 		if exp == 0 {
 			exp = 3600
 		}
-		fmt.Fprintf(w, `{"access_token":"A%d","refresh_token":"R1","expires_in":%d,"token_type":"Bearer"}`, f.logins+f.refresh, exp)
+		fmt.Fprintf(w, `{"access_token":"A%d","refresh_token":"R%d","expires_in":%d,"token_type":"Bearer"}`, f.logins+f.refresh, f.logins+f.refresh, exp)
 	})
 	auth := func(w http.ResponseWriter, r *http.Request) bool {
 		f.mu.Lock()
@@ -627,6 +633,32 @@ func TestTokenRefreshAndReauth(t *testing.T) {
 	}
 }
 
+// Refresh tokens are single-use: each new one must be stored, or the next
+// refresh fails and falls back to a password login.
+func TestRotatedRefreshTokenIsStored(t *testing.T) {
+	_, fs, cfg, st := setup(t, nil)
+	ctx := context.Background()
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		s.sky.ExpireForTest()
+		if _, err := s.sky.Frames(ctx); err != nil { // scheduled refresh
+			t.Fatal(err)
+		}
+		fs.mu.Lock()
+		fs.revoked = fmt.Sprintf("A%d", fs.logins+fs.refresh)
+		fs.mu.Unlock()
+		if _, err := s.sky.Frames(ctx); err != nil { // refresh after a 401
+			t.Fatal(err)
+		}
+	}
+	if fs.logins != 1 || fs.refresh != 6 {
+		t.Errorf("logins=%d refreshes=%d, want 1 and 6", fs.logins, fs.refresh)
+	}
+}
+
 func TestSelectFrames(t *testing.T) {
 	all := []skylight.Frame{{ID: "1", Name: "A"}, {ID: "2", Name: "B"}}
 	if _, err := selectFrames(all, nil, nil); err == nil {
@@ -860,5 +892,116 @@ func TestVideosSkippedWhenDisabled(t *testing.T) {
 	}
 	if len(fs.uploads) != 1 {
 		t.Errorf("uploads = %d, want 1 (video skipped)", len(fs.uploads))
+	}
+}
+
+// A video that exceeds Skylight's limit in every rendition stays too large
+// until Immich transcodes it: the pass skips it and still succeeds.
+func TestOversizedAssetIsSkippedNotFailed(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+	fi, fs, cfg, st := setup(t, func(c *config.Config) {
+		c.IncludeVideo = true
+		c.MaxUploadBytes = 10
+	})
+	fi.favorites = []map[string]any{asset("vid", "video/quicktime", "VIDEO")}
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := s.Once(context.Background()); err != nil {
+			t.Fatalf("pass failed: %v", err)
+		}
+	}
+	if len(fs.uploads) != 0 {
+		t.Errorf("uploads = %d", len(fs.uploads))
+	}
+	if n := strings.Count(logs.String(), "level=WARN"); n != 1 {
+		t.Errorf("%d warnings in three passes, want 1:\n%s", n, logs.String())
+	}
+}
+
+// An outage of one rendition is a failure, even when the fallback is too large.
+func TestRenditionOutageIsNotOversized(t *testing.T) {
+	fi, _, cfg, st := setup(t, func(c *config.Config) {
+		c.IncludeVideo = true
+		c.MaxUploadBytes = 10
+	})
+	fi.favorites = []map[string]any{asset("broken", "video/quicktime", "VIDEO")}
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Once(context.Background()); err == nil {
+		t.Error("pass with an unreadable rendition succeeded")
+	}
+}
+
+// Searching a deleted tag returns nothing. With REMOVE_UNSELECTED that must
+// not look like "no photo is selected any more".
+func TestDeletedTagRemovesNothing(t *testing.T) {
+	for _, frameTag := range []bool{false, true} {
+		t.Run(fmt.Sprintf("frameTag=%v", frameTag), func(t *testing.T) {
+			photos := []map[string]any{asset("a", "image/jpeg", "IMAGE"), asset("b", "image/jpeg", "IMAGE")}
+			fi, fs, cfg, st := setup(t, func(c *config.Config) {
+				c.Favorites = false
+				c.RemoveUnselected = true
+				if frameTag {
+					c.FrameTagTemplate = "Skylight/{{.Name}}"
+				} else {
+					c.Tags = []string{"Family/Skylight"}
+				}
+			})
+			tagID := "tag-1"
+			if frameTag {
+				tagID = "tag-skylight-kitchen"
+			}
+			fi.byTag = map[string][]map[string]any{tagID: photos}
+			fi.tagged = photos
+			s, err := newSyncer(t, cfg, st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Once(context.Background()); err != nil || len(fs.uploads) != 2 {
+				t.Fatalf("setup: %v, %d uploads", err, len(fs.uploads))
+			}
+			path := fi.tags[tagID]
+			delete(fi.tags, tagID)
+			fi.byTag, fi.tagged = nil, nil
+			if err := s.Once(context.Background()); err == nil || len(fs.deleted) != 0 {
+				t.Fatalf("deleted tag: err=%v, photos removed from frame=%v", err, fs.deleted)
+			}
+			// Recreated under a new ID: picked up without a restart.
+			fi.tags["tag-new"] = path
+			fi.byTag = map[string][]map[string]any{"tag-new": photos[:1]}
+			_ = s.Once(context.Background())
+			if err := s.Once(context.Background()); err != nil || len(fs.deleted) != 1 {
+				t.Errorf("recreated tag: err=%v, removed=%v, want one removal", err, fs.deleted)
+			}
+		})
+	}
+}
+
+// Immich's tag cleanup job deletes tags without assets. An unused frame tag
+// is simply created again.
+func TestEmptyFrameTagIsRecreated(t *testing.T) {
+	fi, _, cfg, st := setup(t, func(c *config.Config) {
+		c.Favorites = false
+		c.RemoveUnselected = true
+		c.FrameTagTemplate = "Skylight/{{.Name}}"
+	})
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(fi.tags, "tag-skylight-kitchen")
+	if err := s.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fi.tags["tag-skylight-kitchen"] == "" {
+		t.Error("frame tag not recreated")
 	}
 }

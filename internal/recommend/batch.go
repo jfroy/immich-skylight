@@ -91,10 +91,10 @@ func (s *Service) analyzeBatch(ctx context.Context, ids []string, o analyzeOpts)
 		budget = 128 << 20
 	}
 	var retained int64
-	full := false
+	full, start := false, s.now()
 	for i, id := range ids {
 		if full {
-			items[i] = &batchItem{deferred: true, deferCode: "deferred_capacity", start: s.now()}
+			items[i] = &batchItem{deferred: true, deferCode: deferCapacity, start: s.now()}
 			continue
 		}
 		if ctx.Err() != nil {
@@ -113,12 +113,15 @@ func (s *Service) analyzeBatch(ctx context.Context, ids []string, o analyzeOpts)
 			// The budget otherwise bounds all retained batch pixels/bytes.
 			if retained > 0 && it.r.MemoryBytes() > budget-retained {
 				it.r = nil
-				it.deferred, it.deferCode, full = true, "deferred_capacity", true
+				it.deferred, it.deferCode, full = true, deferCapacity, true
 				continue
 			}
 			retained += it.r.MemoryBytes()
 			full = retained >= budget
 		}
+	}
+	if s.metrics != nil {
+		s.metrics.RecommendBatch("prepare", len(items), s.now().Sub(start), 0, countDeferred(items))
 	}
 	for _, phase := range s.manifest.Phases() {
 		s.runPhase(ctx, phase, items, o)
@@ -159,6 +162,7 @@ func (s *Service) runPhase(ctx context.Context, phase []inference.StageSpec, ite
 		}()
 	}
 	var n int
+	before := countDeferred(items)
 	for _, it := range items {
 		if it.active() {
 			n++
@@ -174,7 +178,7 @@ func (s *Service) runPhase(ctx context.Context, phase []inference.StageSpec, ite
 		s.setDegraded("inference_wait", "")
 	}
 	if s.metrics != nil && n > 0 {
-		s.metrics.RecommendBatch(phase[0].Name, n, s.now().Sub(start), waits.total(), countDeferred(items))
+		s.metrics.RecommendBatch(phase[0].Name, n, s.now().Sub(start), waits.total(), countDeferred(items)-before)
 	}
 }
 
@@ -223,6 +227,12 @@ func (s *Service) runItemStage(ctx context.Context, spec inference.StageSpec, it
 			// breaker is open: nothing was learned about the asset. A call
 			// that completed before the deadline keeps its outcome.
 			it.deferred = true
+			if ctx.Err() == nil {
+				it.deferCode = deferCircuit
+			}
+			if s.metrics != nil && so.Result == inference.Errored {
+				s.metrics.RecommendInference(spec.Name, string(so.Result), so.Latency)
+			}
 			return
 		}
 		waits.progress(s.now())
@@ -234,7 +244,7 @@ func (s *Service) runItemStage(ctx context.Context, spec inference.StageSpec, it
 			it.blocked = true
 		}
 		if s.metrics != nil {
-			s.metrics.RecommendInference(so.Stage, string(so.Result), 0)
+			s.metrics.RecommendInference(so.Stage, string(so.Result), so.Latency)
 		}
 		return
 	}

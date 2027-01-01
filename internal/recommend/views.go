@@ -215,7 +215,7 @@ func (s *Service) inferenceView(ctx context.Context) InferenceView {
 	if s.vlm != nil {
 		v.Model, v.Revision = s.vlm.Model(), s.vlm.Revision()
 	}
-	v.CircuitOpen, _ = s.circuit.open(s.now())
+	v.CircuitOpen, _, _ = s.openAnalyzer(s.now())
 	if s.manifest != nil {
 		for _, st := range s.manifest.Stages {
 			a, r := st.AnalyzerID, st.Revision

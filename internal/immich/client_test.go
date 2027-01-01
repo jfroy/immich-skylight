@@ -92,6 +92,42 @@ func TestErrorParsingAndSentinels(t *testing.T) {
 	}
 }
 
+// Immich answers 400, not 404, for an asset, tag or person that does not
+// exist or that the key cannot reach.
+func TestMissingEntityIsNotFound(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"Not found or no asset.read access": true,
+		"Not found or no tag.delete access": true,
+		"Asset not found":                   true,
+		"Tag not found":                     true,
+		"Invalid filter: field not founded": false,
+		"id must be a UUID":                 false,
+	} {
+		c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(400)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": msg, "error": "Bad Request", "statusCode": 400})
+		}))
+		_, err := c.AssetInfo(context.Background(), "gone")
+		if got := errors.Is(err, ErrNotFound); got != want {
+			t.Errorf("%q: not found = %v, want %v (%v)", msg, got, want, err)
+		}
+		if got := c.DeleteTag(context.Background(), "gone") == nil; got != want {
+			t.Errorf("%q: deleting a missing tag succeeded = %v, want %v", msg, got, want)
+		}
+	}
+}
+
+func TestRenameTagUsesPatch(t *testing.T) {
+	var method string
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method = r.Method
+		fmt.Fprint(w, `{"id":"t","name":"New","value":"A/New"}`)
+	}))
+	if err := c.RenameTag(context.Background(), "t", "New"); err != nil || method != http.MethodPatch {
+		t.Errorf("rename: method=%s err=%v", method, err)
+	}
+}
+
 func TestRetryTransientWithRetryAfter(t *testing.T) {
 	var n atomic.Int32
 	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,12 +214,12 @@ func TestSearchRequestBody(t *testing.T) {
 	after := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	before := after.Add(time.Hour)
 	q := Query{IsFavorite: true, TagIDs: []string{"t1", "t2"}, PersonIDs: []string{"p1"}, Type: "IMAGE",
-		Visibility: "timeline", UpdatedAfter: after, UpdatedBefore: before, WithPeople: true, Size: 500}
+		Visibility: "timeline", UpdatedAfter: after, UpdatedBefore: before, WithPeople: true, Unstacked: true, Size: 500}
 	if _, err := c.SearchPage(context.Background(), q, "cur"); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]any{
-		"size": 500.0, "withExif": true, "withPeople": true, "cursor": "cur",
+		"size": 500.0, "withExif": true, "withPeople": true, "withStacked": false, "cursor": "cur",
 		"filter": map[string]any{
 			"isFavorite": map[string]any{"eq": true},
 			"tagIds":     map[string]any{"any": []any{"t1", "t2"}},

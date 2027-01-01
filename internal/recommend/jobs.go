@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jfroy/immich-skylight/internal/config"
@@ -29,9 +30,6 @@ const (
 	JobCancel         = "cancel"
 	JobSyncResolution = "sync_resolution"
 )
-
-// asyncKinds are executed by the durable runner.
-var asyncKinds = []string{JobScan, JobAnalysis, JobPlan, JobPlanApply, JobTagAdoption, JobReconciliation}
 
 // APIError is an admission error mapped to an HTTP problem.
 type APIError struct {
@@ -289,9 +287,25 @@ func (s *Service) controlState(ctx context.Context) ControlState {
 // Control returns the current control state.
 func (s *Service) Control(ctx context.Context) ControlState { return s.controlState(ctx) }
 
-// opsLoop claims and executes durable jobs. Handlers never run on the HTTP
+// jobLanes groups job kinds that run one at a time. Analysis and scans can
+// take hours on a large library, so neither may hold up the short jobs.
+var jobLanes = [][]string{
+	{JobAnalysis},
+	{JobScan},
+	{JobPlan, JobPlanApply, JobTagAdoption, JobReconciliation},
+}
+
+func (s *Service) runJobLanes(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, kinds := range jobLanes {
+		wg.Go(func() { s.opsLoop(ctx, kinds) })
+	}
+	wg.Wait()
+}
+
+// opsLoop claims and executes durable jobs of the given kinds. Handlers never run on the HTTP
 // request path, and never while holding a database transaction.
-func (s *Service) opsLoop(ctx context.Context) {
+func (s *Service) opsLoop(ctx context.Context, kinds []string) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
@@ -300,7 +314,7 @@ func (s *Service) opsLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		op, err := s.st.ClaimOperation(ctx, asyncKinds, s.owner, 2*time.Minute, s.now())
+		op, err := s.st.ClaimOperation(ctx, kinds, s.owner, 2*time.Minute, s.now())
 		if err != nil || op == nil {
 			continue
 		}
@@ -530,15 +544,24 @@ func (s *Service) runAnalysisJob(ctx context.Context, j jobCtx, r AnalysisReques
 	}
 	processed := int64(len(ids) - len(pending))
 	swapDeferred := false
-	deferCode := "deferred_swap"
+	deferCode := deferSwap
 	for start := 0; start < len(pending); start += size {
 		if err := ctx.Err(); err != nil {
 			finish()
 			return res, err
 		}
+		if s.paused(ctx, state.PauseAnalysis) {
+			finish()
+			return nil, &errDeferred{until: s.now().Add(time.Minute), code: deferPaused,
+				detail: "analysis is paused; resumes automatically after the pause is cleared", result: res}
+		}
+		if open, until, reason := s.openAnalyzer(s.now()); open {
+			finish()
+			return nil, &errDeferred{until: until, code: deferCircuit, detail: circuitDetail(reason), result: res}
+		}
 		if now := s.now(); !config.InWindows(s.rc.Inference.AnalysisWindow, now) {
 			finish()
-			return nil, &errDeferred{until: config.NextWindowStart(s.rc.Inference.AnalysisWindow, now), code: "deferred_window",
+			return nil, &errDeferred{until: config.NextWindowStart(s.rc.Inference.AnalysisWindow, now), code: deferWindow,
 				detail: "outside INFERENCE_ANALYSIS_WINDOW; resumes automatically at the next window", result: res}
 		}
 		chunk := pending[start:min(start+size, len(pending))]
@@ -602,14 +625,22 @@ func (s *Service) runAnalysisJob(ctx context.Context, j jobCtx, r AnalysisReques
 	if swapDeferred {
 		finish()
 		detail := "the model pool did not load in time; resumes automatically"
-		if deferCode == "deferred_capacity" {
-			detail = "prepared rendition memory budget reached; remaining assets resume automatically"
+		switch deferCode {
+		case deferCapacity:
+			detail = "prepared rendition memory limit reached; remaining assets resume automatically"
+		case deferCircuit:
+			_, _, reason := s.openAnalyzer(s.now())
+			detail = circuitDetail(reason)
 		}
 		return nil, &errDeferred{until: s.now().Add(time.Minute), code: deferCode,
 			detail: detail, result: res}
 	}
 	finish()
 	return res, nil
+}
+
+func circuitDetail(reason string) string {
+	return "analyzer unavailable (" + reason + "); resumes automatically once its circuit breaker closes"
 }
 
 func (s *Service) selectAnalysisAssets(ctx context.Context, r AnalysisRequest) ([]string, error) {

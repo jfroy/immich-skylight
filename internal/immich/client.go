@@ -57,7 +57,9 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("immich: %s %s: %d %s", e.Method, e.Path, e.StatusCode, e.Message)
 }
 
-// Is maps status codes onto the sentinel errors.
+// Is maps responses onto the sentinel errors. Immich answers 400, not 404,
+// for an entity that does not exist or that the key's user cannot reach; a
+// key that lacks a permission gets 403 instead.
 func (e *Error) Is(target error) bool {
 	switch target {
 	case ErrUnauthorized:
@@ -65,9 +67,15 @@ func (e *Error) Is(target error) bool {
 	case ErrForbidden:
 		return e.StatusCode == http.StatusForbidden
 	case ErrNotFound:
-		return e.StatusCode == http.StatusNotFound
+		return e.StatusCode == http.StatusNotFound || e.StatusCode == http.StatusBadRequest && missingEntity(e.Message)
 	}
 	return false
+}
+
+// missingEntity recognizes Immich's messages for an absent or inaccessible
+// entity: "Not found or no <permission> access" and "<Entity> not found".
+func missingEntity(msg string) bool {
+	return strings.HasPrefix(msg, "Not found or no ") || strings.HasSuffix(msg, " not found")
 }
 
 // Options configures New.
@@ -155,7 +163,6 @@ type Asset struct {
 	// means the server did not report people, not that none were recognized.
 	People   []AssetPerson `json:"people"`
 	Stack    *AssetStack   `json:"stack"`
-	Tags     []Tag         `json:"tags"`
 	ExifInfo struct {
 		Description      string     `json:"description"`
 		DateTimeOriginal *time.Time `json:"dateTimeOriginal"`
@@ -277,14 +284,15 @@ func (c *Client) UpsertTags(ctx context.Context, paths []string) ([]Tag, error) 
 	return out, nil
 }
 
-// RenameTag changes a tag's leaf name; its parent cannot change.
+// RenameTag changes a tag's leaf name; its parent cannot change. PATCH works
+// on every supported server; Immich has deprecated PUT for removal in v5.
 func (c *Client) RenameTag(ctx context.Context, id, name string) error {
 	if strings.Contains(name, "/") {
 		return fmt.Errorf("immich: tag name %q must not contain '/'", name)
 	}
 	ctx, span := tracer.Start(ctx, "immich.RenameTag", trace.WithAttributes(attribute.String("tag_id", id), attribute.String("name", name)))
 	defer span.End()
-	return recordErr(span, c.do(ctx, http.MethodPut, "/api/tags/"+url.PathEscape(id), map[string]any{"name": name}, nil))
+	return recordErr(span, c.do(ctx, http.MethodPatch, "/api/tags/"+url.PathEscape(id), map[string]any{"name": name}, nil))
 }
 
 // DeleteTag deletes a tag; Immich unlinks it from its assets. Deleting a tag
@@ -320,6 +328,9 @@ type Query struct {
 	UpdatedAfter, UpdatedBefore time.Time
 	// WithPeople requests recognized people on each asset.
 	WithPeople bool
+	// Unstacked restricts results to assets outside any stack. Results never
+	// carry Asset.Stack, so this is how a search tells stack members apart.
+	Unstacked bool
 	// Size is the page size (default 1000).
 	Size int
 }
@@ -367,6 +378,9 @@ func (q Query) body(cursor string) map[string]any {
 	}
 	if q.WithPeople {
 		body["withPeople"] = true
+	}
+	if q.Unstacked {
+		body["withStacked"] = false
 	}
 	return body
 }

@@ -38,8 +38,7 @@ func (c *Client) People(ctx context.Context, page, size int, withHidden bool) (P
 	return p, err
 }
 
-// Person reads one person. Missing or merged-away IDs return ErrNotFound
-// (or ErrForbidden/ErrBadRequest depending on the server).
+// Person reads one person. Missing or merged-away IDs return ErrNotFound.
 func (c *Client) Person(ctx context.Context, id string) (Person, error) {
 	var p Person
 	err := c.do(ctx, http.MethodGet, "/api/people/"+url.PathEscape(id), nil, &p)
@@ -155,11 +154,11 @@ func (c *Client) TagAssets(ctx context.Context, tagID string, ids []string, add 
 	return out, nil
 }
 
-// TagMembers returns the IDs of every non-trashed asset carrying tagID.
+// TagMembers returns the IDs of every non-trashed asset carrying tagID or
+// one of its descendants: search results do not say which tag matched, so
+// callers that need exact membership must refuse a tag with children.
 // Trashed assets are not reported; callers revoke them through metadata
-// refresh rather than tag readback. When the server reports each
-// asset's tags, membership is checked directly so assets reached only
-// through descendant tags are excluded.
+// refresh rather than tag readback.
 func (c *Client) TagMembers(ctx context.Context, tagID string) (map[string]bool, error) {
 	out := map[string]bool{}
 	cursor := ""
@@ -169,9 +168,6 @@ func (c *Client) TagMembers(ctx context.Context, tagID string) (map[string]bool,
 			return nil, err
 		}
 		for _, a := range p.Items {
-			if a.Tags != nil && indexFunc(a.Tags, func(t Tag) bool { return t.ID == tagID }) < 0 {
-				continue
-			}
 			out[a.ID] = true
 		}
 		if p.Next == "" {

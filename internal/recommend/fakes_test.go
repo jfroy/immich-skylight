@@ -46,6 +46,7 @@ type fakeImmich struct {
 	ambiguous bool // next TagAssets returns ErrAmbiguous after applying
 	pageSize  int
 	version   immich.ServerVersion // zero means 3.2.2
+	infoErr   error                // returned by every AssetInfo when set
 }
 
 func newFakeImmich() *fakeImmich {
@@ -53,8 +54,10 @@ func newFakeImmich() *fakeImmich {
 		assets: map[string]immich.Asset{}, images: map[string][]byte{}, tags: map[string]immich.Tag{}, members: map[string]map[string]bool{}, pageSize: 2}
 }
 
-func notFound(path string) error {
-	return &immich.Error{Method: "GET", Path: path, StatusCode: 404, Message: "not found"}
+// missing is Immich's answer for an entity that does not exist or that the
+// key's user cannot reach: 400, not 404.
+func missing(path, permission string) error {
+	return &immich.Error{Method: "GET", Path: path, StatusCode: 400, Message: "Not found or no " + permission + " access"}
 }
 
 func (f *fakeImmich) Version(context.Context) (immich.ServerVersion, error) {
@@ -89,7 +92,7 @@ func (f *fakeImmich) Person(_ context.Context, id string) (immich.Person, error)
 	if p, ok := f.people[id]; ok {
 		return p, nil
 	}
-	return immich.Person{}, notFound("/api/people/" + id)
+	return immich.Person{}, missing("/api/people/"+id, "person.read")
 }
 
 func (f *fakeImmich) SearchPage(_ context.Context, q immich.Query, cursor string) (immich.Page, error) {
@@ -113,6 +116,9 @@ func (f *fakeImmich) SearchPage(_ context.Context, q immich.Query, cursor string
 		if q.Visibility != "" && a.Visibility != q.Visibility {
 			continue
 		}
+		if q.Unstacked && a.Stack != nil {
+			continue
+		}
 		if !q.UpdatedAfter.IsZero() && a.UpdatedAt.Before(q.UpdatedAfter) {
 			continue
 		}
@@ -129,6 +135,7 @@ func (f *fakeImmich) SearchPage(_ context.Context, q immich.Query, cursor string
 		if !q.WithPeople {
 			a.People = nil
 		}
+		a.Stack = nil // Immich reports stacks only on detail reads
 		out.Items = append(out.Items, a)
 	}
 	if start+f.pageSize < len(ids) {
@@ -140,10 +147,13 @@ func (f *fakeImmich) SearchPage(_ context.Context, q immich.Query, cursor string
 func (f *fakeImmich) AssetInfo(_ context.Context, id string) (immich.Asset, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.infoErr != nil {
+		return immich.Asset{}, f.infoErr
+	}
 	if a, ok := f.assets[id]; ok {
 		return a, nil
 	}
-	return immich.Asset{}, notFound("/api/assets/" + id)
+	return immich.Asset{}, missing("/api/assets/"+id, "asset.read")
 }
 
 func (f *fakeImmich) Download(_ context.Context, id string, _ immich.Rendition, _ int64) (*immich.Blob, error) {
@@ -152,7 +162,10 @@ func (f *fakeImmich) Download(_ context.Context, id string, _ immich.Rendition, 
 	if b, ok := f.images[id]; ok {
 		return &immich.Blob{Data: b, ContentType: "image/jpeg"}, nil
 	}
-	return nil, notFound("/api/assets/" + id + "/thumbnail")
+	if _, ok := f.assets[id]; !ok {
+		return nil, missing("/api/assets/"+id+"/thumbnail", "asset.view")
+	}
+	return nil, &immich.Error{Method: "GET", Path: "/api/assets/" + id + "/thumbnail", StatusCode: 404, Message: "Asset media not found"}
 }
 
 func (f *fakeImmich) Tags(context.Context) ([]immich.Tag, error) {
@@ -189,6 +202,10 @@ func (f *fakeImmich) TagAssets(_ context.Context, tagID string, ids []string, ad
 	var out []immich.BulkResult
 	for _, id := range ids {
 		r := immich.BulkResult{ID: id, Success: true}
+		if _, ok := f.assets[id]; !ok && add {
+			out = append(out, immich.BulkResult{ID: id, Error: immich.BulkNoPermission})
+			continue
+		}
 		switch {
 		case add && f.members[tagID][id]:
 			r = immich.BulkResult{ID: id, Error: immich.BulkDuplicate}
@@ -257,6 +274,17 @@ func solidJPEG(mark uint8, w, h int) []byte {
 }
 
 var assetN int
+
+// deleteAsset removes an asset permanently, tags included.
+func (f *fakeImmich) deleteAsset(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.assets, id)
+	delete(f.images, id)
+	for _, m := range f.members {
+		delete(m, id)
+	}
+}
 
 // addAsset registers an image with people and a marker verdict.
 func (f *fakeImmich) addAsset(t0 time.Time, mark uint8, people ...string) string {
@@ -464,6 +492,38 @@ func (l *callLog) snapshot() []string {
 	defer l.mu.Unlock()
 	return slices.Clone(l.calls)
 }
+
+// fakeMetrics counts what analysis reports.
+type fakeMetrics struct {
+	Metrics
+	mu        sync.Mutex
+	inference []string       // stage/result per observation
+	timed     int            // observations with a latency
+	deferred  map[string]int // by phase
+}
+
+func (m *fakeMetrics) RecommendInference(stage, result string, d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.inference = append(m.inference, stage+"/"+result)
+	if d > 0 {
+		m.timed++
+	}
+}
+
+func (m *fakeMetrics) RecommendBatch(phase string, _ int, _, _ time.Duration, deferred int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.deferred == nil {
+		m.deferred = map[string]int{}
+	}
+	m.deferred[phase] += deferred
+}
+
+func (m *fakeMetrics) RecommendScan(string, string)          {}
+func (m *fakeMetrics) RecommendTagDrift(string, int, int)    {}
+func (m *fakeMetrics) RecommendJob(string, string)           {}
+func (m *fakeMetrics) RecommendSelection(int, int, int, int) {}
 
 // fakeGuard scores exposed_genitals high for markNude images. swaps makes
 // the next N calls return a swapping CallError.

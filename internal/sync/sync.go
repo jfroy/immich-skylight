@@ -31,14 +31,16 @@ var tracer = otel.Tracer("github.com/jfroy/immich-skylight/internal/sync")
 
 // Syncer coordinates one or more sync passes.
 type Syncer struct {
-	cfg    *config.Config
-	im     *immich.Client
-	sky    *skylight.Client
-	st     *state.State
-	log    *slog.Logger
-	rec    *metrics.Recorder
-	tags   []string // resolved Immich tag IDs (apply to all frames)
-	frames []string // resolved Skylight frame IDs, in configured order
+	cfg  *config.Config
+	im   *immich.Client
+	sky  *skylight.Client
+	st   *state.State
+	log  *slog.Logger
+	rec  *metrics.Recorder
+	tags []string // resolved Immich tag IDs (apply to all frames)
+	// selectors are the IMMICH_TAGS entries that tags was resolved from.
+	selectors []string
+	frames    []string // resolved Skylight frame IDs, in configured order
 	// frameTags maps Immich tag ID -> Skylight frame ID for per-frame tags.
 	frameTags map[string]string
 
@@ -47,6 +49,9 @@ type Syncer struct {
 	// unknown outcomes are held rather than replayed.
 	gate   managed.Gate
 	report atomic.Pointer[managed.SyncReport]
+
+	// oversized holds assets already reported as over the upload limit.
+	oversized map[string]bool
 
 	ready   atomic.Bool
 	trigger chan struct{}
@@ -85,7 +90,7 @@ func New(ctx context.Context, o Options) (*Syncer, error) {
 	defer span.End()
 
 	cfg := o.Config
-	s := &Syncer{cfg: cfg, st: o.State, log: o.Logger, rec: o.Metrics, trigger: make(chan struct{}, 1), gate: o.Gate}
+	s := &Syncer{cfg: cfg, st: o.State, log: o.Logger, rec: o.Metrics, trigger: make(chan struct{}, 1), gate: o.Gate, oversized: map[string]bool{}}
 	var err error
 
 	s.im, err = immich.New(immich.Options{
@@ -128,6 +133,7 @@ func New(ctx context.Context, o Options) (*Syncer, error) {
 			}
 		}
 	}
+	s.selectors = selectors
 	if s.tags, err = s.im.ResolveTags(ctx, selectors); err != nil {
 		return nil, fail(span, err)
 	}
@@ -395,7 +401,7 @@ func (s *Syncer) Once(ctx context.Context) (err error) {
 	span.SetAttributes(attribute.Int("selected", len(desired)), attribute.Int("pending", len(uploads)))
 	log.InfoContext(ctx, "sync pass", "selected", len(desired), "pending_uploads", len(uploads))
 
-	var sent, failed int
+	var sent, failed, oversized int
 	for i := len(uploads) - 1; i >= 0; i-- { // oldest first so the frame stays chronological
 		j := uploads[i]
 		if ctx.Err() != nil {
@@ -403,6 +409,18 @@ func (s *Syncer) Once(ctx context.Context) (err error) {
 		}
 		if err := s.upload(ctx, j.asset, j.frames, tracked[j.asset.ID], ps); err != nil {
 			if errors.Is(err, errBlocked) {
+				continue
+			}
+			if errors.Is(err, immich.ErrTooLarge) {
+				// Permanent until Immich has a smaller rendition: not a failed
+				// pass, and worth one warning rather than one per pass.
+				oversized++
+				level := slog.LevelWarn
+				if s.oversized[j.asset.ID] {
+					level = slog.LevelDebug
+				}
+				s.oversized[j.asset.ID] = true
+				log.Log(ctx, level, "asset skipped: every rendition exceeds the upload limit", "asset", j.asset.ID, "file", j.asset.OriginalFileName, "err", err)
 				continue
 			}
 			failed++
@@ -422,8 +440,8 @@ func (s *Syncer) Once(ctx context.Context) (err error) {
 		removed = s.removeUnselected(ctx, desired, tracked, ps)
 	}
 
-	span.SetAttributes(attribute.Int("sent", sent), attribute.Int("failed", failed), attribute.Int("removed", removed))
-	log.InfoContext(ctx, "sync pass done", "sent", sent, "failed", failed, "removed", removed, "blocked", ps.blocked, "took", time.Since(start).Round(time.Millisecond))
+	span.SetAttributes(attribute.Int("sent", sent), attribute.Int("failed", failed), attribute.Int("too_large", oversized), attribute.Int("removed", removed))
+	log.InfoContext(ctx, "sync pass done", "sent", sent, "failed", failed, "too_large", oversized, "removed", removed, "blocked", ps.blocked, "took", time.Since(start).Round(time.Millisecond))
 	if failed > 0 && sent == 0 && len(uploads) > 0 {
 		return fmt.Errorf("all %d uploads failed", failed)
 	}
@@ -481,6 +499,9 @@ func (s *Syncer) desired(ctx context.Context, ps *passState) (map[string]map[str
 			add(a, qq.frames)
 		}
 	}
+	if err := s.verifyTags(ctx); err != nil {
+		return nil, nil, err
+	}
 	if skippedVideos > 0 {
 		s.log.InfoContext(ctx, "videos selected but INCLUDE_VIDEOS is false; skipping", "count", skippedVideos)
 	}
@@ -490,6 +511,88 @@ func (s *Syncer) desired(ctx context.Context, ps *passState) (map[string]map[str
 		}
 	}
 	return desired, order, nil
+}
+
+// verifyTags checks that the tags just searched still exist. Immich answers a
+// search for a deleted tag with no results, which REMOVE_UNSELECTED would take
+// for an empty selection. It runs after the searches so that a tag deleted
+// meanwhile is caught too. A renamed tag keeps its ID and stays selected.
+func (s *Syncer) verifyTags(ctx context.Context) error {
+	if len(s.tags) == 0 && len(s.frameTags) == 0 {
+		return nil
+	}
+	all, err := s.im.Tags(ctx)
+	if err != nil {
+		return fmt.Errorf("verifying selected tags: %w", err)
+	}
+	alive := map[string]bool{}
+	byValue := map[string]string{}
+	for _, t := range all {
+		alive[t.ID] = true
+		byValue[strings.ToLower(t.Value)] = t.ID
+	}
+	for id, frame := range s.frameTags {
+		if alive[id] {
+			continue
+		}
+		if err := s.replaceFrameTag(ctx, id, frame, byValue); err != nil {
+			return err
+		}
+	}
+	for _, id := range s.tags {
+		if alive[id] {
+			continue
+		}
+		tags, err := s.im.ResolveTags(ctx, s.selectors)
+		if err != nil {
+			return fmt.Errorf("a selected tag was deleted in Immich; nothing was changed: %w", err)
+		}
+		s.tags = tags
+		return errors.New("a selected tag was replaced in Immich; the next pass uses the new one")
+	}
+	return nil
+}
+
+// replaceFrameTag handles the deletion of a frame's tag. A tag recreated under
+// the same path is adopted for the next pass. An unused tag (Immich's tag
+// cleanup deletes those) is created again. Otherwise the pass must stop: the
+// photos on the frame may have been selected by the lost tag.
+func (s *Syncer) replaceFrameTag(ctx context.Context, tagID, frame string, byValue map[string]string) error {
+	recorded, err := s.st.FrameTags(ctx)
+	if err != nil {
+		return fmt.Errorf("reading frame tags: %w", err)
+	}
+	path := recorded[frame].TagValue
+	newID, recreated := byValue[strings.ToLower(path)]
+	if !recreated {
+		tracked, err := s.st.Snapshot(ctx)
+		if err != nil {
+			return fmt.Errorf("reading state: %w", err)
+		}
+		for _, rec := range tracked {
+			if len(rec.Messages[frame]) > 0 {
+				return fmt.Errorf("frame tag %q was deleted in Immich; no photos were changed. Create it again and tag its photos, or restart to start over with an empty tag", path)
+			}
+		}
+		if !s.remoteWritesAllowed(ctx) {
+			return errBlocked
+		}
+		tags, err := s.im.UpsertTags(ctx, []string{path})
+		if err != nil {
+			return err
+		}
+		newID = tags[0].ID
+	}
+	if err := s.st.SetFrameTag(ctx, state.FrameTag{FrameID: frame, TagID: newID, TagValue: path}); err != nil {
+		return err
+	}
+	delete(s.frameTags, tagID)
+	s.frameTags[newID] = frame
+	if recreated {
+		return fmt.Errorf("frame tag %q was replaced in Immich; the next pass uses the new one", path)
+	}
+	s.log.InfoContext(ctx, "frame tag created again", "frame_id", frame, "tag", path)
+	return nil
 }
 
 // managedDesired adds the managed publish selection: members of the last
@@ -643,6 +746,8 @@ func (s *Syncer) upload(ctx context.Context, a immich.Asset, frames []string, ex
 
 // fetch downloads the configured rendition, falling back to Immich's preview
 // when the original/fullsize is unavailable or not a format Skylight accepts.
+// It returns immich.ErrTooLarge only if size alone ruled the asset out: a
+// failed download of another rendition may succeed later and takes precedence.
 func (s *Syncer) fetch(ctx context.Context, a immich.Asset) (data []byte, ext, rendition string, err error) {
 	var chain []immich.Rendition
 	switch s.cfg.ImageSource {
@@ -659,7 +764,7 @@ func (s *Syncer) fetch(ctx context.Context, a immich.Asset) (data []byte, ext, r
 		chain = []immich.Rendition{immich.RenditionPlayback, immich.RenditionOriginal}
 	}
 
-	var lastErr error
+	var lastErr, failed error
 	for _, r := range chain {
 		rendition = string(r)
 		if r == immich.RenditionOriginal && skylight.SupportedExt(a.OriginalMimeType) == "" {
@@ -672,6 +777,7 @@ func (s *Syncer) fetch(ctx context.Context, a immich.Asset) (data []byte, ext, r
 				lastErr = fmt.Errorf("%w (MAX_UPLOAD_BYTES=%d)", err, s.cfg.MaxUploadBytes)
 			} else {
 				lastErr = fmt.Errorf("download %s: %w", r, err)
+				failed = lastErr
 			}
 			continue
 		}
@@ -681,6 +787,9 @@ func (s *Syncer) fetch(ctx context.Context, a immich.Asset) (data []byte, ext, r
 		}
 		data = blob.Data
 		return data, ext, rendition, nil
+	}
+	if failed != nil {
+		lastErr = failed
 	}
 	return nil, "", rendition, lastErr
 }

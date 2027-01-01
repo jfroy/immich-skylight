@@ -321,6 +321,8 @@ type StageOutcome struct {
 	// Skipped is true when the stage was not run (e.g. VLM after a local
 	// required stage did not pass).
 	Skipped bool
+	// Latency is the duration of the analyzer call; 0 when none was made.
+	Latency time.Duration
 }
 
 // Fused is the aggregate safety/content decision.

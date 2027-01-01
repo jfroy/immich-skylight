@@ -204,17 +204,36 @@ func (s *State) SetAssetStatus(ctx context.Context, id, status string, reasons [
 }
 
 // InvalidateDecisions returns qualified assets whose decision was made under
-// another policy to pending_analysis (they reuse cached stage evidence when
+// another policy, or that are held without any decision because analysis kept
+// failing, to pending_analysis (they reuse cached stage evidence when
 // inputs/analyzers are unchanged). Eligible assets keep their approval until
 // reanalysis completes only if keepEligible is true (weight-only changes);
 // safety/content policy changes must pass false.
 func (s *State) InvalidateDecisions(ctx context.Context, policy string, keepEligible bool, now time.Time) (int64, error) {
 	q := `UPDATE recommend_asset SET status = 'pending_analysis', updated_at = ?
-		WHERE qualified = 1 AND decision_policy IS NOT NULL AND decision_policy <> ?`
+		WHERE qualified = 1 AND (decision_policy <> ? OR (decision_policy IS NULL AND status = 'held_review'))`
 	if keepEligible {
 		q += ` AND status <> 'eligible'`
 	}
 	res, err := s.db.ExecContext(ctx, q, ts(now), policy)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// EnqueueUndecided queues analysis for every qualified asset that waits for a
+// decision under policy and has no live work item, including eligible assets
+// that keep their approval until they are rescored.
+func (s *State) EnqueueUndecided(ctx context.Context, policy string, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `INSERT INTO recommend_job(asset_id, kind, generation, status, next_attempt_at, created_at, updated_at)
+		SELECT asset_id, 'analyze', 1, 'pending', ?, ?, ? FROM recommend_asset
+			WHERE qualified = 1 AND (status = 'pending_analysis' OR decision_policy <> ?)
+		ON CONFLICT(asset_id, kind) DO UPDATE SET
+			generation = recommend_job.generation + 1, status = 'pending', attempts = 0,
+			next_attempt_at = excluded.next_attempt_at, error_code = NULL, updated_at = excluded.updated_at
+			WHERE recommend_job.status IN ('done', 'failed')`,
+		ts(now), ts(now), ts(now), policy)
 	if err != nil {
 		return 0, err
 	}

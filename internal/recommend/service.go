@@ -97,7 +97,9 @@ type Service struct {
 	// shared model pool runs one phase sequence at a time.
 	batchMu sync.Mutex
 
-	circuit circuit
+	// Each analyzer kind has its own breaker: one that works must not hide an
+	// outage of the other.
+	circuit, guardCircuit circuit
 
 	mu       sync.Mutex
 	degraded map[string]string // component -> reason
@@ -223,7 +225,7 @@ func (s *Service) nudgeSync() {
 }
 
 // Run starts workers and the scheduling loop until ctx ends. Startup never
-// blocks on a paid probe or on Immich: health and control stay available
+// blocks on an analyzer or on Immich: health and control stay available
 // while dependencies fail, and failures surface as degraded status.
 func (s *Service) Run(ctx context.Context) error {
 	if err := s.recover(ctx); err != nil {
@@ -235,7 +237,7 @@ func (s *Service) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func() { defer wg.Done(); f(ctx) }()
 	}
-	start(s.opsLoop)
+	start(s.runJobLanes)
 	start(s.ingestLoop)
 	if s.rc.Inference.Enabled() {
 		for range s.rc.Inference.Concurrency {
@@ -288,6 +290,11 @@ func (s *Service) recover(ctx context.Context) error {
 			return err
 		}
 		s.log.Info("scoring policy changed: rescoring from cached observations", "assets", n)
+	}
+	if n, err := s.st.EnqueueUndecided(ctx, s.policy.DecisionHash(), now); err != nil {
+		return err
+	} else if n > 0 {
+		s.log.Info("analysis queued for photos without a current decision", "assets", n)
 	}
 	peopleHash := hashJSON([]any{s.policy.PersonIDs, s.policy.PersonMatch})
 	if prevPeople != "" && prevPeople != peopleHash {
@@ -406,8 +413,7 @@ func (s *Service) checkImmich(ctx context.Context) bool {
 	var missing []string
 	for _, id := range s.rc.PersonIDs {
 		if _, err := s.im.Person(ctx, id); err != nil {
-			var ie *immich.Error
-			if errors.As(err, &ie) && ie.StatusCode >= 400 && ie.StatusCode < 500 && ie.StatusCode != 429 {
+			if errors.Is(err, immich.ErrNotFound) {
 				missing = append(missing, id)
 				continue
 			}
@@ -444,6 +450,30 @@ func (c *circuit) open(now time.Time) (bool, string) {
 	defer c.mu.Unlock()
 	return now.Before(c.openUntil), c.reason
 }
+
+// openAnalyzer reports whether either analyzer's breaker is open, until when
+// and why.
+func (s *Service) openAnalyzer(now time.Time) (open bool, until time.Time, reason string) {
+	for _, c := range []*circuit{&s.circuit, &s.guardCircuit} {
+		if o, why := c.open(now); o && c.until().After(until) {
+			open, until, reason = true, c.until(), why
+		}
+	}
+	return open, until, reason
+}
+
+// recordFailure counts an analyzer failure. Once the breaker is open the
+// failure is attributed to the analyzer: the returned error defers the asset,
+// which then neither burns an attempt nor ends up held for review.
+func (c *circuit) recordFailure(now time.Time, err error, hard bool) error {
+	c.record(false, now, err.Error(), hard)
+	if open, _ := c.open(now); open {
+		return fmt.Errorf("%w: %w", ErrCircuitOpen, err)
+	}
+	return nil
+}
+
+func (c *circuit) until() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.openUntil }
 
 func (c *circuit) record(ok bool, now time.Time, reason string, hard bool) {
 	c.mu.Lock()

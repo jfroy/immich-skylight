@@ -298,9 +298,7 @@ func (s *Service) applyMembership(ctx context.Context, role, tagID string, ids [
 			ok := r.Success || (add && r.Error == immich.BulkDuplicate) || (!add && r.Error == immich.BulkNotFound)
 			if !ok {
 				failed++
-				if r.Error == immich.BulkNoPermission {
-					_ = s.st.SetTagState(ctx, role, state.TagPermissionDenied, "no permission for some assets (tag.asset / asset access)", now)
-				}
+				s.recheckRefused(ctx, r)
 				continue
 			}
 			_ = s.st.SetObserved(ctx, role, r.ID, add, now)
@@ -308,6 +306,19 @@ func (s *Service) applyMembership(ctx context.Context, role, tagID string, ids [
 		}
 	}
 	return confirmed, failed
+}
+
+// recheckRefused re-reads an asset Immich refused to tag. A key without
+// tag.asset gets 403 for the whole request, so a per-asset refusal means that
+// this asset was deleted or is out of reach, and says nothing about the tag.
+func (s *Service) recheckRefused(ctx context.Context, r immich.BulkResult) {
+	if r.Error != immich.BulkNoPermission && r.Error != immich.BulkNotFound {
+		return
+	}
+	qualified, err := s.refreshAsset(ctx, r.ID, s.currentGeneration(ctx))
+	if err != nil || qualified {
+		s.log.Warn("Immich refused to tag an asset", "asset", r.ID, "reason", r.Error, "err", err)
+	}
 }
 
 // applyRevocations revokes selected/observed/snapshot members that lost
@@ -580,6 +591,9 @@ func (s *Service) executeOps(ctx context.Context, tagID string, ids []string, op
 		for _, r := range results {
 			op := ops[r.ID]
 			ok := r.Success || (add && r.Error == immich.BulkDuplicate) || (!add && r.Error == immich.BulkNotFound)
+			if !ok {
+				s.recheckRefused(ctx, r)
+			}
 			switch {
 			case ok:
 				s.confirmPublish(ctx, op, now)

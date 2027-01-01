@@ -1,6 +1,7 @@
 package recommend
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,15 @@ import (
 var (
 	ErrCircuitOpen = errors.New("inference circuit open")
 	ErrNoInference = errors.New("inference is not configured")
+)
+
+// Reasons for returning an asset or job to its queue.
+const (
+	deferSwap     = "deferred_swap"     // model pool loading, throttling or batch deadline
+	deferCapacity = "deferred_capacity" // batch memory limit reached
+	deferCircuit  = "deferred_circuit"  // analyzer outage: its breaker is open
+	deferWindow   = "deferred_window"   // outside the analysis window
+	deferPaused   = "deferred_paused"   // analysis is paused
 )
 
 // mediaOptions returns the shared preparation parameters.
@@ -54,7 +64,7 @@ func (s *Service) analysisTick(ctx context.Context) int {
 	if s.paused(ctx, state.PauseAnalysis) || !config.InWindows(inf.AnalysisWindow, now) {
 		return 0
 	}
-	if open, _ := s.circuit.open(now); open {
+	if open, _, _ := s.openAnalyzer(now); open {
 		return 0
 	}
 	size := max(1, inf.BatchSize)
@@ -100,10 +110,11 @@ type analyzeOutcome struct {
 	Stages  []inference.StageOutcome
 	Retry   bool // retriable error
 	// SwapDeferred: the model pool did not load in time, gateway throttling
-	// outlasted the wait allowance, or the batch deadline passed. Nothing
-	// was learned about the asset; it returns to the queue.
+	// outlasted the wait allowance, an analyzer's breaker is open, or the batch
+	// deadline or memory limit was reached. Nothing was learned about the
+	// asset; it returns to the queue.
 	SwapDeferred bool
-	DeferCode    string // deferred_swap or deferred_capacity
+	DeferCode    string // one of the defer* codes
 	Err          error
 	Latency      time.Duration
 	Digest       string
@@ -115,11 +126,12 @@ func (s *Service) finishWork(ctx context.Context, w state.Work, out analyzeOutco
 	now := s.now()
 	switch {
 	case out.SwapDeferred:
-		code := out.DeferCode
-		if code == "" {
-			code = "deferred_swap"
+		next := now.Add(time.Minute)
+		if out.DeferCode == deferCapacity {
+			// The batch was full, nothing else: due now, batch delay included.
+			next = now.Add(-s.rc.Inference.BatchDelay)
 		}
-		_ = s.st.DeferWork(ctx, w, code, now.Add(time.Minute), now)
+		_ = s.st.DeferWork(ctx, w, cmp.Or(out.DeferCode, deferSwap), next, now)
 	case out.Retry && w.Attempts <= s.rc.Inference.MaxRetries:
 		_ = s.st.RetryWork(ctx, w, "pending", "analysis_error", now.Add(backoff(w.Attempts)), now)
 	case out.Retry:
@@ -162,7 +174,10 @@ func (s *Service) prepareItem(ctx context.Context, assetID string, o analyzeOpts
 		it.deferred = true // cut short by the batch deadline: retry later, no attempt burned
 		return it
 	case errors.Is(err, immich.ErrNotFound):
-		// Preview may not be generated yet: retry; a full sweep settles it.
+		// Deleted, or the preview is not generated yet (retry).
+		if qualified, rerr := s.refreshAsset(ctx, assetID, s.currentGeneration(ctx)); rerr == nil && !qualified {
+			return finish(analyzeOutcome{})
+		}
 		return finish(analyzeOutcome{Retry: true, Err: err})
 	case errors.Is(err, immich.ErrTooLarge):
 		return finish(s.decide(ctx, a, state.Decision{Status: state.StatusHeldReview, ReasonCodes: []string{"rendition_too_large"}}, o, out))
@@ -211,7 +226,7 @@ func (s *Service) finalizeItem(ctx context.Context, it *batchItem, o analyzeOpts
 		_ = s.st.PutAnalysis(ctx, state.Analysis{Key: it.aggKey, AssetID: it.asset.ID, InputDigest: it.r.Digest, PolicyHash: s.policy.DecisionHash(),
 			Decision: d.Status, ReasonCodes: d.ReasonCodes, Observation: string(obs), StageKeys: it.keys, CreatedAt: s.now()})
 	}
-	d.AnalysisKey = it.aggKey
+	d.AnalysisKey, d.PerceptualHash = it.aggKey, it.r.PerceptualHash()
 	return s.decide(ctx, it.asset, d, o, withRendition(out, it.r))
 }
 
@@ -233,7 +248,7 @@ func (s *Service) decideFromAnalysis(ctx context.Context, a state.Asset, an stat
 		out.Retry = true
 		return out
 	}
-	d.AnalysisKey = an.Key
+	d.AnalysisKey, d.PerceptualHash = an.Key, r.PerceptualHash()
 	return s.decide(ctx, a, d, o, withRendition(out, r))
 }
 
@@ -289,9 +304,14 @@ func (s *Service) runGuard(ctx context.Context, spec inference.StageSpec, a stat
 		s.storeEvidence(ctx, key, spec.Name, spec.Role, spec.AnalyzerID, spec.Revision, a.ID, r.Digest, so, map[string]any{"coverage": cov})
 		return so, key, nil
 	}
+	if open, reason := s.guardCircuit.open(s.now()); open {
+		return so, "", fmt.Errorf("%w: %s", ErrCircuitOpen, reason)
+	}
 	cctx, cancel := context.WithTimeout(ctx, spec.CallTimeout())
 	defer cancel()
+	start := s.now()
 	res, err := s.guards[spec.Name].Classify(cctx, views, cov)
+	so.Latency = s.now().Sub(start)
 	if err != nil {
 		if _, wait := inference.WaitFor(err); wait {
 			return so, "", err // the batch runner waits and retries
@@ -299,13 +319,14 @@ func (s *Service) runGuard(ctx context.Context, spec inference.StageSpec, a stat
 		if ctx.Err() != nil {
 			return so, "", err // cut short by the batch deadline
 		}
-		var ce *inference.CallError
-		if errors.As(err, &ce) && (ce.Code == "model_mismatch" || ce.Code == "config" || ce.Code == "auth") {
+		hard := misconfigured(err)
+		if hard {
 			s.setDegraded("inference", "stage "+spec.Name+": "+err.Error())
 		}
 		so.Result, so.Reasons = inference.Errored, []string{"guard_error"}
-		return so, "", nil
+		return so, "", s.guardCircuit.recordFailure(s.now(), err, hard)
 	}
+	s.guardCircuit.record(true, s.now(), "", false)
 	so.Result, so.Reasons = res.Result, res.Reasons
 	s.storeEvidence(ctx, key, spec.Name, spec.Role, spec.AnalyzerID, spec.Revision, a.ID, r.Digest, so,
 		map[string]any{"signals": res.Signals, "coverage": cov, "requests": res.Requests})
@@ -331,7 +352,6 @@ func (s *Service) runVLM(ctx context.Context, spec inference.StageSpec, a state.
 		}
 	}
 	if open, reason := s.circuit.open(s.now()); open {
-		so.Result, so.Reasons = inference.Errored, []string{"circuit_open"}
 		return so, "", fmt.Errorf("%w: %s", ErrCircuitOpen, reason)
 	}
 	views, cov, err := r.Views(s.rc.Inference.VLMMaxEdge, s.rc.Inference.MaxViews)
@@ -344,7 +364,7 @@ func (s *Service) runVLM(ctx context.Context, spec inference.StageSpec, a state.
 	}
 	start := s.now()
 	res, err := s.vlm.Assess(ctx, views, s.rc.Inference.MaxOutputTokens)
-	lat := s.now().Sub(start)
+	so.Latency = s.now().Sub(start)
 	if err != nil {
 		if _, wait := inference.WaitFor(err); wait {
 			return so, "", err // not a failure: pool loading or gateway throttling
@@ -352,23 +372,15 @@ func (s *Service) runVLM(ctx context.Context, spec inference.StageSpec, a state.
 		if ctx.Err() != nil {
 			return so, "", err // cut short by the deadline/shutdown: not a provider failure
 		}
-		var ce *inference.CallError
-		hard := errors.As(err, &ce) && (ce.Code == "auth" || ce.Code == "config" || ce.Code == "http_4xx" || ce.Code == "model_mismatch")
-		s.circuit.record(false, s.now(), err.Error(), hard)
+		hard := misconfigured(err)
 		if hard {
 			s.setDegraded("inference", "analyzer configuration/auth error: "+err.Error())
 		}
-		if s.metrics != nil {
-			s.metrics.RecommendInference(spec.Name, "error", lat)
-		}
 		so.Result, so.Reasons = inference.Errored, []string{"vlm_error"}
-		return so, "", nil
+		return so, "", s.circuit.recordFailure(s.now(), err, hard)
 	}
 	s.circuit.record(true, s.now(), "", false)
 	s.setDegraded("inference", "")
-	if s.metrics != nil {
-		s.metrics.RecommendInference(spec.Name, "ok", lat)
-	}
 	ev := map[string]any{"coverage": cov, "model": res.Model, "request_id": res.RequestID}
 	switch {
 	case res.Refused:
@@ -384,6 +396,12 @@ func (s *Service) runVLM(ctx context.Context, spec inference.StageSpec, a state.
 	}
 	s.storeEvidence(ctx, key, spec.Name, spec.Role, s.vlm.AnalyzerID(), s.vlm.Model()+"@"+s.vlm.Revision(), a.ID, r.Digest, so, ev)
 	return so, key, nil
+}
+
+// misconfigured reports an analyzer error that retrying cannot fix.
+func misconfigured(err error) bool {
+	var ce *inference.CallError
+	return errors.As(err, &ce) && (ce.Code == "auth" || ce.Code == "config" || ce.Code == "http_4xx" || ce.Code == "model_mismatch")
 }
 
 func categoryOf(so inference.StageOutcome) string {

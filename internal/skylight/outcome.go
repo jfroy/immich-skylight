@@ -47,25 +47,27 @@ func (c *Client) UploadEach(ctx context.Context, frameIDs []string, ext string, 
 // Ambiguous reports whether a failed upload may nevertheless have created a
 // message on the frame.
 //
-// Audit of go-skylight v0.2.2: UploadPhoto first POSTs /upload_url (which
-// creates the message and is retried by the library on network errors, 5xx
-// and 429, and replayed once more by withAuthRetry after a 401), then PUTs
-// the bytes to a presigned URL (not retried). A definite rejection of the
-// first request (4xx, including 401 and 429 after retries) created nothing.
-// Everything else — transport errors, 5xx after retries, cancellation, or
+// Audit of go-skylight v0.2.14: UploadPhoto first POSTs /upload_url, which
+// creates the message. The library retries that request only after a 429 and
+// replays it once after a 401 and a token refresh; withAuthRetry may replay it
+// once more after a 401. It then PUTs the bytes to a presigned URL (not
+// retried). A definite rejection of the first request (4xx, including 401 and
+// 429 after retries), or no session to send it with, created nothing.
+// Everything else — transport errors, 5xx, cancellation, or
 // any failure of the byte upload after the message was created — has an
 // unknown remote outcome and must not be blindly replayed.
 func Ambiguous(err error) bool {
 	if err == nil {
 		return false
 	}
+	var sess *sessionError
 	var auth *lib.AuthError
 	var val *lib.ValidationError
 	var nf *lib.NotFoundError
 	var rl *lib.RateLimitError
 	var he *lib.HTTPError
 	switch {
-	case errors.As(err, &auth), errors.As(err, &val), errors.As(err, &nf), errors.As(err, &rl):
+	case errors.As(err, &sess), errors.As(err, &auth), errors.As(err, &val), errors.As(err, &nf), errors.As(err, &rl):
 		return false
 	case errors.As(err, &he):
 		return he.StatusCode >= 500

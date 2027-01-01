@@ -75,7 +75,7 @@ type OpenAIOptions struct {
 
 // OpenAI is the first VLM adapter: vision chat completions with inline
 // image bytes and strict JSON-schema output. It makes exactly one attempt;
-// retries are separate, separately reserved attempts owned by the caller.
+// the caller owns retries.
 type OpenAI struct {
 	o    OpenAIOptions
 	base *url.URL
@@ -269,44 +269,6 @@ func classifyHTTP(resp *http.Response, body []byte) *CallError {
 		e.Code = "http_4xx"
 	}
 	return e
-}
-
-// CheckModel verifies (free of charge) that the endpoint lists the model.
-// Endpoints without GET /models return nil: capability is then proven only
-// by a real calibration.
-func (c *OpenAI) CheckModel(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base.JoinPath("models").String(), nil)
-	if err != nil {
-		return err
-	}
-	if c.o.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.o.APIKey)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
-		return nil
-	}
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("listing models: HTTP %d", resp.StatusCode)
-	}
-	var out struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
-		return fmt.Errorf("listing models: %w", err)
-	}
-	for _, m := range out.Data {
-		if m.ID == c.o.Model {
-			return nil
-		}
-	}
-	return fmt.Errorf("model %q is not offered by %s", c.o.Model, c.base.Host)
 }
 
 func retryAfter(h http.Header, def time.Duration) time.Duration {

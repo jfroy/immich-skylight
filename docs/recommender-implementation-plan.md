@@ -592,6 +592,24 @@ that failed first:
 | An open circuit breaker counted remaining photos as failed attempts | Items defer on `ErrCircuitOpen` | `TestBatchOpenCircuitDefers` |
 | An analysis job retried every remaining chunk after the first swap timeout | The job stops at the first swap deferral | `TestAnalysisJobStopsAtFirstSwapDeferral` |
 
+### Review against Immich 4.0.1 and go-skylight 0.2.14 (2026-12-31)
+
+| Finding | Fix | Test |
+|---|---|---|
+| Immich reports missing assets as 400, so a deleted selected photo was never revoked | `ErrNotFound` covers those 400 responses | `TestMissingEntityIsNotFound`, `TestDeletedSelectedPhotoIsRevoked` |
+| One refused asset marked the whole managed tag `permission_denied` | Only that asset is read again | `TestDeletedCandidateDoesNotFreezeTag` |
+| A key without `asset.read` (403) revoked every photo | 403 leaves records untouched | `TestForbiddenReadKeepsSelection` |
+| Secondary stack members were not recognized: search omits stacks | Second search with `withStacked: false` | `TestScanExcludesSecondaryStackMembers` |
+| Policy changes did not queue any work | `EnqueueUndecided` at startup | `TestScoringPolicyChangeRescoresEligible`, `TestAnalyzerChangeRequeuesDecisions` |
+| The perceptual hash was never stored, so near-duplicates were not grouped | Decisions carry it | `TestDecisionRecordsPerceptualHash` |
+| An analyzer outage parked photos in review; the guard had no breaker | One breaker per analyzer; failures that open it defer | `TestAnalyzerOutageDoesNotParkPhotos` |
+| Analysis jobs ignored the pause and blocked all other jobs | `deferred_paused`; job lanes | `TestAnalysisJobHonorsPause`, `TestAnalysisJobDoesNotBlockOtherJobs` |
+| VLM calls were counted twice and deferrals were counted again in each phase | One observation per call, deferrals by phase | `TestInferenceMetricsCountEachStageOnce`, `TestBatchMetricsAttributeDeferralToItsPhase` |
+| With `REMOVE_UNSELECTED`, deleting a selected tag emptied the frames | The pass verifies its tags before acting | `TestDeletedTagRemovesNothing`, `TestEmptyFrameTagIsRecreated` |
+| Videos over the upload limit failed every pass | Skipped, one warning | `TestOversizedAssetIsSkippedNotFailed` |
+| Refresh tokens renewed inside go-skylight were lost | Every exchange is stored | `TestRotatedRefreshTokenIsStored` |
+| A failed login marked the upload outcome unknown | Definite failure | `TestUploadAmbiguity` |
+
 ### Decisions made during implementation
 
 - The router Service is `skylight-router-proxy:8080`: LLMKube names it that way.
@@ -608,10 +626,9 @@ that failed first:
   request. Validation does not check it against the router's hold time, and it defaults
   to 60 s when the manifest omits it.
 - After a wait, the guard re-asks every signal × view for that photo from the start.
-- The VLM inference metric is recorded twice per call, and the batch deferred count
-  accumulates across phases.
-- A deferral sets the item's next attempt to one minute later, which restarts the
-  batch-delay clock, so a deferred photo waits another full batch delay.
+- A deferral for a swap, throttling or an outage sets the item's next attempt to one
+  minute later, which restarts the batch-delay clock, so the photo waits another full
+  batch delay. A deferral for lack of batch memory is due at once.
 - Answers that keep a raw SentencePiece marker (`▁yes`) are not recognized. That fails
   safe but would hold every photo; check it on the first live run (gate 3).
 - The vLLM pods can reach any HTTPS host; a plain NetworkPolicy cannot limit egress to
