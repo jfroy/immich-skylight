@@ -1,0 +1,7 @@
+{
+  "version": "single-vlm-2026-09",
+  "architecture": "single-vlm",
+  "stages": [
+    {"name": "vlm", "kind": "vlm", "role": "required"}
+  ]
+}

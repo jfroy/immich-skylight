@@ -1,0 +1,253 @@
+# Local inference for the recommender: a Shieldstral policy classifier ("guard") and a
+# Qwen3.5-9B VLM, both on stock vLLM, managed by the LLMKube operator
+# (https://github.com/defilantech/llmkube). See
+# docs/recommender-design.md ("Local inference").
+#
+# The two models share one GPU slot through a ModelPool: at most one is loaded at a
+# time, and the ModelRouter holds a request for the other model open while it swaps
+# (503 + Retry-After past swapBudget). The daemon analyzes photos in batch phases
+# (all guard calls, then all VLM calls), so a batch costs two swaps.
+#
+# The GPU is shared with other workloads through DRA (ResourceClaimTemplate
+# any-nvidia-gpu); nothing here requests nvidia.com/gpu. Pair this with
+# INFERENCE_ANALYSIS_WINDOW so batches start in quiet hours.
+#
+# Scale-to-zero when idle needs the LLMKube ModelPool "reclaim without default"
+# change (reclaim-to-zero). Until it is available this pool uses swapPolicy: sticky:
+# after a sweep, scale the resident member down by hand, for example
+#   kubectl scale inferenceservice/skylight-vlm --replicas=0
+#
+# Weights are pinned with vLLM's --revision/--tokenizer-revision (the served model
+# name carries the same commit, so a different revision cannot answer under the
+# pinned name). Both repositories are ungated: no Hugging Face token is needed.
+# Downloaded weights persist on the skylight-hf-cache PVC (the node running the
+# GPU must be able to mount it).
+# Weights cache shared by both vLLM services (they never run at the same time).
+# Without it every scale-from-zero re-downloads ~26 GB from Hugging Face.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: skylight-hf-cache
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 60Gi
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: shieldstral-3b
+spec:
+  source: mistralai/Shieldstral-1.0-3B
+  format: safetensors
+  hardware:
+    accelerator: cuda
+    gpu:
+      resourceClaims:
+        - name: gpu
+          resourceClaimTemplateName: any-nvidia-gpu
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen35-9b
+spec:
+  source: Qwen/Qwen3.5-9B
+  format: safetensors
+  hardware:
+    accelerator: cuda
+    gpu:
+      resourceClaims:
+        - name: gpu
+          resourceClaimTemplateName: any-nvidia-gpu
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: skylight-guard
+spec:
+  modelRef: shieldstral-3b
+  runtime: vllm
+  image: vllm/vllm-openai:v0.30.0@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90
+  skipModelInit: true # vLLM downloads the pinned revision itself
+  replicas: 0 # the ModelPool/router activates it on demand
+  nodeSelector:
+    nvidia.com/gpu.product: NVIDIA-RTX-4000-Ada-Generation
+  podLabels:
+    immich-skylight/role: vllm
+  vllmConfig:
+    quantization: fp8
+    # vLLM checks free VRAM against this fraction even with an explicit KV
+    # budget. 0.30 needs ~6 GiB free; validate the guard's peak at rollout.
+    gpuMemoryUtilization: 0.30
+    maxModelLen: 8192
+  extraArgs:
+    - --revision=003ec7e2b0bab5f0e6307edbaf186fa5822b76f5
+    - --tokenizer-revision=003ec7e2b0bab5f0e6307edbaf186fa5822b76f5
+    - --served-model-name=shieldstral-003ec7e2
+    - --kv-cache-memory-bytes=1073741824
+    - --enforce-eager
+    - '--limit-mm-per-prompt={"image":1,"video":0}'
+  env:
+    - { name: HF_HOME, value: /cache/huggingface }
+  extraVolumes:
+    - name: hf-cache
+      persistentVolumeClaim: { claimName: skylight-hf-cache }
+  extraVolumeMounts:
+    - { name: hf-cache, mountPath: /cache/huggingface }
+  endpoint:
+    port: 8000
+    type: ClusterIP
+  resources:
+    cpu: "4"
+    memory: 16Gi
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: skylight-vlm
+spec:
+  modelRef: qwen35-9b
+  runtime: vllm
+  image: vllm/vllm-openai:v0.30.0@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90
+  skipModelInit: true
+  replicas: 0
+  nodeSelector:
+    nvidia.com/gpu.product: NVIDIA-RTX-4000-Ada-Generation
+  podLabels:
+    immich-skylight/role: vllm
+  vllmConfig:
+    quantization: fp8
+    # ~13 GiB free on the 20 GiB card, leaving room for its other tenants.
+    # The KV byte budget below controls allocation; this is a startup check.
+    gpuMemoryUtilization: 0.65
+    kvCacheDtype: fp8_e4m3
+    maxModelLen: 16384
+  extraArgs:
+    - --revision=c202236235762e1c871ad0ccb60c8ee5ba337b9a
+    - --tokenizer-revision=c202236235762e1c871ad0ccb60c8ee5ba337b9a
+    - --served-model-name=qwen3.5-9b-c2022362
+    - --kv-cache-memory-bytes=2147483648
+    - --enforce-eager
+    - '--limit-mm-per-prompt={"image":6,"video":0}'
+  env:
+    - { name: HF_HOME, value: /cache/huggingface }
+  extraVolumes:
+    - name: hf-cache
+      persistentVolumeClaim: { claimName: skylight-hf-cache }
+  extraVolumeMounts:
+    - { name: hf-cache, mountPath: /cache/huggingface }
+  endpoint:
+    port: 8000
+    type: ClusterIP
+  resources:
+    cpu: "4"
+    memory: 32Gi
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: ModelPool
+metadata:
+  name: skylight-gpu
+spec:
+  nodeSelector:
+    nvidia.com/gpu.product: NVIDIA-RTX-4000-Ada-Generation
+  gpu: 1
+  # Switch to "reclaim" with reclaimAfter: 5m (and no default) once LLMKube supports
+  # reclaiming to zero, so the GPU is released after each batch.
+  swapPolicy: sticky
+  swapBudget: 300s
+  members:
+    - inferenceServiceRef:
+        name: skylight-guard
+    - inferenceServiceRef:
+        name: skylight-vlm
+---
+# One OpenAI-compatible endpoint (Service skylight-router-proxy:8080) routing on the
+# request's "model" field. Unknown models match no rule and are rejected.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: ModelRouter
+metadata:
+  name: skylight
+spec:
+  backends:
+    - name: guard
+      tier: local
+      inferenceServiceRef:
+        name: skylight-guard
+    - name: vlm
+      tier: local
+      inferenceServiceRef:
+        name: skylight-vlm
+  rules:
+    - name: guard
+      match:
+        models: [shieldstral-003ec7e2]
+      route:
+        backends: [guard]
+    - name: vlm
+      match:
+        models: [qwen3.5-9b-c2022362]
+      route:
+        backends: [vlm]
+---
+# The router has no inbound authentication for local backends, and vLLM's --api-key
+# cannot be used behind it: network policy is the boundary. Only the recommender may
+# reach the router.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: skylight-router-ingress
+spec:
+  podSelector:
+    matchLabels:
+      inference.llmkube.dev/model-router: skylight
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: immich-skylight
+      ports:
+        - port: 8080
+---
+# vLLM pods: ingress only from the router, the LLMKube controller (idle probes) and
+# the metrics scraper; egress only to DNS and HTTPS (Hugging Face weight downloads,
+# the first time; a plain NetworkPolicy cannot restrict HTTPS to one FQDN).
+# Adjust the namespace names to where the operator and the scraper run.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: skylight-vllm
+spec:
+  podSelector:
+    matchLabels:
+      immich-skylight/role: vllm
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              inference.llmkube.dev/model-router: skylight
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: llmkube-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-agents
+      ports:
+        - port: 8000
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    - ports:
+        - { port: 443, protocol: TCP }

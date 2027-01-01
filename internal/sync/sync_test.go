@@ -1,8 +1,11 @@
 package sync
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/jfroy/immich-skylight/internal/config"
+	"github.com/jfroy/immich-skylight/internal/immich"
 	"github.com/jfroy/immich-skylight/internal/metrics"
 	"github.com/jfroy/immich-skylight/internal/skylight"
 	"github.com/jfroy/immich-skylight/internal/state"
@@ -33,6 +37,9 @@ type fakeImmich struct {
 	renames     []string
 	deletedTags []string
 	downloads   int
+	images      map[string][]byte // real thumbnails by asset id (managed tests)
+	version     string            // server version (default 4.0.1)
+	filters     []map[string]any  // search filters received, in order
 }
 
 var extByMime = map[string]string{"image/jpeg": ".jpg", "image/heic": ".heic", "image/x-canon-cr2": ".cr2", "video/mp4": ".mp4"}
@@ -40,7 +47,7 @@ var extByMime = map[string]string{"image/jpeg": ".jpg", "image/heic": ".heic", "
 func asset(id, mime, typ string) map[string]any {
 	return map[string]any{
 		"id": id, "type": typ, "originalMimeType": mime, "originalFileName": id + extByMime[mime],
-		"checksum": "sum-" + id, "isFavorite": true, "fileCreatedAt": time.Now(),
+		"checksum": "sum-" + id, "isFavorite": true, "visibility": "timeline", "fileCreatedAt": time.Now(),
 		"exifInfo": map[string]any{"description": "caption " + id},
 	}
 }
@@ -59,11 +66,11 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if _, ok := f.tags[id]; !ok {
-			http.Error(w, "no such tag", 404)
+			http.Error(w, `{"message":"Not found or no tag.update access","statusCode":400}`, 400)
 			return
 		}
 		switch r.Method {
-		case http.MethodPut:
+		case http.MethodPatch:
 			var body struct {
 				Name string `json:"name"`
 			}
@@ -119,23 +126,52 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	})
+	mux.HandleFunc("/api/server/version", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		v := cmp.Or(f.version, "4.0.1")
+		f.mu.Unlock()
+		var n [3]int
+		_, _ = fmt.Sscanf(v, "%d.%d.%d", &n[0], &n[1], &n[2])
+		_ = json.NewEncoder(w).Encode(map[string]int{"major": n[0], "minor": n[1], "patch": n[2]})
+	})
 	mux.HandleFunc("/api/search/metadata", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		// Like Immich: the structured filter and the deprecated flat
+		// fields cannot be mixed, and this fake only speaks the former.
+		for _, flat := range []string{"page", "tagIds", "isFavorite", "withDeleted", "personIds"} {
+			if _, ok := body[flat]; ok {
+				http.Error(w, `{"message":"deprecated field `+flat+`"}`, 400)
+				return
+			}
+		}
+		filter, _ := body["filter"].(map[string]any)
 		f.mu.Lock()
+		f.filters = append(f.filters, filter)
 		items := f.favorites
-		if ids, ok := body["tagIds"].([]any); ok && len(ids) == 1 {
-			if id := ids[0].(string); id == "tag-1" {
-				items = f.tagged
-			} else {
-				items = f.byTag[id]
+		if tags, ok := filter["tagIds"].(map[string]any); ok {
+			// tagIds.any: the union of each tag's assets.
+			items = nil
+			seen := map[any]bool{}
+			anyOf, _ := tags["any"].([]any)
+			for _, id := range anyOf {
+				members := f.byTag[id.(string)]
+				if id == "tag-1" {
+					members = f.tagged
+				}
+				for _, a := range members {
+					if !seen[a["id"]] {
+						seen[a["id"]] = true
+						items = append(items, a)
+					}
+				}
 			}
 		}
 		f.mu.Unlock()
-		if pg, _ := body["page"].(float64); pg > 1 || body["cursor"] != nil {
+		if body["cursor"] != nil {
 			items = nil
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": items, "nextPage": nil}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": items, "nextCursor": nil}})
 	})
 	mux.HandleFunc("/api/assets/", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -147,6 +183,10 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 		case strings.HasSuffix(r.URL.Path, "/video/playback"):
 			if id == "notranscoded" {
 				http.Error(w, "no playback", 404)
+				return
+			}
+			if id == "broken" {
+				http.Error(w, "disk error", 400)
 				return
 			}
 			w.Header().Set("Content-Type", "video/mp4")
@@ -162,6 +202,14 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 			}
 			fmt.Fprint(w, "ORIGINAL-"+id)
 		default:
+			f.mu.Lock()
+			img, ok := f.images[id]
+			f.mu.Unlock()
+			if ok {
+				w.Header().Set("Content-Type", "image/jpeg")
+				_, _ = w.Write(img)
+				return
+			}
 			if r.URL.Query().Get("size") == "fullsize" && id == "nofull" {
 				http.Error(w, "not generated", 404)
 				return
@@ -187,6 +235,7 @@ type fakeSkylight struct {
 	expireIn    int
 	revoked     string // bearer token that should be rejected
 	kitchenName string // overrides frame 111 name
+	s3Fail      bool   // presigned PUT fails after the message was created
 }
 
 func (f *fakeSkylight) handler(t *testing.T, self func() string) http.Handler {
@@ -226,7 +275,8 @@ func (f *fakeSkylight) handler(t *testing.T, self func() string) http.Handler {
 			}
 			f.logins++
 		case "refresh_token":
-			if r.Form.Get("refresh_token") != "R1" {
+			// Refresh tokens are single-use.
+			if r.Form.Get("refresh_token") != fmt.Sprintf("R%d", f.logins+f.refresh) {
 				http.Error(w, "bad refresh", 400)
 				return
 			}
@@ -236,7 +286,7 @@ func (f *fakeSkylight) handler(t *testing.T, self func() string) http.Handler {
 		if exp == 0 {
 			exp = 3600
 		}
-		fmt.Fprintf(w, `{"access_token":"A%d","refresh_token":"R1","expires_in":%d,"token_type":"Bearer"}`, f.logins+f.refresh, exp)
+		fmt.Fprintf(w, `{"access_token":"A%d","refresh_token":"R%d","expires_in":%d,"token_type":"Bearer"}`, f.logins+f.refresh, f.logins+f.refresh, exp)
 	})
 	auth := func(w http.ResponseWriter, r *http.Request) bool {
 		f.mu.Lock()
@@ -296,6 +346,11 @@ func (f *fakeSkylight) handler(t *testing.T, self func() string) http.Handler {
 		var id int
 		fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/s3/"), "%d", &id)
 		f.mu.Lock()
+		if f.s3Fail {
+			f.mu.Unlock()
+			http.Error(w, "boom", 500)
+			return
+		}
 		if f.uploads == nil {
 			f.uploads = map[int]string{}
 		}
@@ -452,6 +507,74 @@ func TestEndToEnd(t *testing.T) {
 	}
 }
 
+func TestTagsMatchAny(t *testing.T) {
+	// IMMICH_TAGS promises that any listed tag qualifies a photo.
+	fi, fs, cfg, st := setup(t, func(c *config.Config) {
+		c.Favorites = false
+		c.Tags = []string{"Family/Skylight", "Family/Other"}
+	})
+	fi.tags = map[string]string{"tag-1": "Family/Skylight", "tag-2": "Family/Other"}
+	fi.tagged = []map[string]any{asset("a", "image/jpeg", "IMAGE")}
+	fi.byTag = map[string][]map[string]any{"tag-2": {asset("b", "image/jpeg", "IMAGE")}}
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fs.uploads) != 2 {
+		t.Errorf("uploads = %v, want a and b", fs.uploads)
+	}
+	if len(fi.filters) != 1 || mustJSON(t, fi.filters[0]["tagIds"]) != `{"any":["tag-1","tag-2"]}` {
+		t.Errorf("search filters = %v", fi.filters)
+	}
+}
+
+func TestUnsupportedImmichChangesNothing(t *testing.T) {
+	// An unsupported server might read the structured filter differently and return
+	// the whole library; sync must not upload or delete anything against it.
+	fi, fs, cfg, st := setup(t, func(c *config.Config) { c.RemoveUnselected = true })
+	fi.favorites = []map[string]any{asset("a", "image/jpeg", "IMAGE")}
+	ctx := context.Background()
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Once(ctx); err != nil || len(fs.uploads) != 1 {
+		t.Fatalf("baseline: %v uploads=%v", err, fs.uploads)
+	}
+
+	fi.mu.Lock()
+	fi.version = "3.4.3"
+	fi.favorites = []map[string]any{asset("x", "image/jpeg", "IMAGE"), asset("y", "image/jpeg", "IMAGE")}
+	fi.mu.Unlock()
+	s2, err := newSyncer(t, cfg, st) // fresh client: no cached version
+	if err != nil {
+		t.Fatal(err)
+	}
+	searches := len(fi.filters)
+	err = s2.Once(ctx)
+	if !errors.Is(err, immich.ErrUnsupportedServer) {
+		t.Errorf("Once on 3.4.3: %v", err)
+	}
+	if len(fs.uploads) != 1 || len(fs.deleted) != 0 || len(fi.filters) != searches {
+		t.Errorf("changes against 3.4.3: uploads=%v deleted=%v searches=%d", fs.uploads, fs.deleted, len(fi.filters)-searches)
+	}
+	if n, _ := st.Count(ctx); n != 1 {
+		t.Errorf("tracked = %d, want 1", n)
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestRenditionFallback(t *testing.T) {
 	fi, fs, cfg, st := setup(t, func(c *config.Config) { c.ImageSource = config.SourceOriginal })
 	fi.favorites = []map[string]any{asset("jpg", "image/jpeg", "IMAGE"), asset("heic", "image/heic", "IMAGE"), asset("nofull", "image/x-canon-cr2", "IMAGE")}
@@ -507,6 +630,32 @@ func TestTokenRefreshAndReauth(t *testing.T) {
 	}
 	if len(fs.uploads) != 2 {
 		t.Errorf("uploads=%d", len(fs.uploads))
+	}
+}
+
+// Refresh tokens are single-use: each new one must be stored, or the next
+// refresh fails and falls back to a password login.
+func TestRotatedRefreshTokenIsStored(t *testing.T) {
+	_, fs, cfg, st := setup(t, nil)
+	ctx := context.Background()
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		s.sky.ExpireForTest()
+		if _, err := s.sky.Frames(ctx); err != nil { // scheduled refresh
+			t.Fatal(err)
+		}
+		fs.mu.Lock()
+		fs.revoked = fmt.Sprintf("A%d", fs.logins+fs.refresh)
+		fs.mu.Unlock()
+		if _, err := s.sky.Frames(ctx); err != nil { // refresh after a 401
+			t.Fatal(err)
+		}
+	}
+	if fs.logins != 1 || fs.refresh != 6 {
+		t.Errorf("logins=%d refreshes=%d, want 1 and 6", fs.logins, fs.refresh)
 	}
 }
 
@@ -743,5 +892,116 @@ func TestVideosSkippedWhenDisabled(t *testing.T) {
 	}
 	if len(fs.uploads) != 1 {
 		t.Errorf("uploads = %d, want 1 (video skipped)", len(fs.uploads))
+	}
+}
+
+// A video that exceeds Skylight's limit in every rendition stays too large
+// until Immich transcodes it: the pass skips it and still succeeds.
+func TestOversizedAssetIsSkippedNotFailed(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+	fi, fs, cfg, st := setup(t, func(c *config.Config) {
+		c.IncludeVideo = true
+		c.MaxUploadBytes = 10
+	})
+	fi.favorites = []map[string]any{asset("vid", "video/quicktime", "VIDEO")}
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := s.Once(context.Background()); err != nil {
+			t.Fatalf("pass failed: %v", err)
+		}
+	}
+	if len(fs.uploads) != 0 {
+		t.Errorf("uploads = %d", len(fs.uploads))
+	}
+	if n := strings.Count(logs.String(), "level=WARN"); n != 1 {
+		t.Errorf("%d warnings in three passes, want 1:\n%s", n, logs.String())
+	}
+}
+
+// An outage of one rendition is a failure, even when the fallback is too large.
+func TestRenditionOutageIsNotOversized(t *testing.T) {
+	fi, _, cfg, st := setup(t, func(c *config.Config) {
+		c.IncludeVideo = true
+		c.MaxUploadBytes = 10
+	})
+	fi.favorites = []map[string]any{asset("broken", "video/quicktime", "VIDEO")}
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Once(context.Background()); err == nil {
+		t.Error("pass with an unreadable rendition succeeded")
+	}
+}
+
+// Searching a deleted tag returns nothing. With REMOVE_UNSELECTED that must
+// not look like "no photo is selected any more".
+func TestDeletedTagRemovesNothing(t *testing.T) {
+	for _, frameTag := range []bool{false, true} {
+		t.Run(fmt.Sprintf("frameTag=%v", frameTag), func(t *testing.T) {
+			photos := []map[string]any{asset("a", "image/jpeg", "IMAGE"), asset("b", "image/jpeg", "IMAGE")}
+			fi, fs, cfg, st := setup(t, func(c *config.Config) {
+				c.Favorites = false
+				c.RemoveUnselected = true
+				if frameTag {
+					c.FrameTagTemplate = "Skylight/{{.Name}}"
+				} else {
+					c.Tags = []string{"Family/Skylight"}
+				}
+			})
+			tagID := "tag-1"
+			if frameTag {
+				tagID = "tag-skylight-kitchen"
+			}
+			fi.byTag = map[string][]map[string]any{tagID: photos}
+			fi.tagged = photos
+			s, err := newSyncer(t, cfg, st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Once(context.Background()); err != nil || len(fs.uploads) != 2 {
+				t.Fatalf("setup: %v, %d uploads", err, len(fs.uploads))
+			}
+			path := fi.tags[tagID]
+			delete(fi.tags, tagID)
+			fi.byTag, fi.tagged = nil, nil
+			if err := s.Once(context.Background()); err == nil || len(fs.deleted) != 0 {
+				t.Fatalf("deleted tag: err=%v, photos removed from frame=%v", err, fs.deleted)
+			}
+			// Recreated under a new ID: picked up without a restart.
+			fi.tags["tag-new"] = path
+			fi.byTag = map[string][]map[string]any{"tag-new": photos[:1]}
+			_ = s.Once(context.Background())
+			if err := s.Once(context.Background()); err != nil || len(fs.deleted) != 1 {
+				t.Errorf("recreated tag: err=%v, removed=%v, want one removal", err, fs.deleted)
+			}
+		})
+	}
+}
+
+// Immich's tag cleanup job deletes tags without assets. An unused frame tag
+// is simply created again.
+func TestEmptyFrameTagIsRecreated(t *testing.T) {
+	fi, _, cfg, st := setup(t, func(c *config.Config) {
+		c.Favorites = false
+		c.RemoveUnselected = true
+		c.FrameTagTemplate = "Skylight/{{.Name}}"
+	})
+	s, err := newSyncer(t, cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(fi.tags, "tag-skylight-kitchen")
+	if err := s.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fi.tags["tag-skylight-kitchen"] == "" {
+		t.Error("frame tag not recreated")
 	}
 }

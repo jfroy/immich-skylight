@@ -1,0 +1,183 @@
+# Opt-in recommender profile. Apply INSTEAD of immich-skylight.yaml (same
+# names, so it replaces the Deployment/Service/PVC); it keeps one writer
+# (replicas: 1, Recreate) and the cgo-free daemon image.
+#
+# Secrets (separate, least privilege; tokens are distinct from WEBHOOK_SECRET):
+#   kubectl create secret generic immich-skylight \
+#     --from-literal=IMMICH_API_KEY=... --from-literal=SKYLIGHT_EMAIL=... --from-literal=SKYLIGHT_PASSWORD=... \
+#     --from-literal=WEBHOOK_SECRET=$(openssl rand -hex 24)
+#   kubectl create secret generic immich-skylight-control \
+#     --from-literal=CONTROL_READ_TOKEN=$(openssl rand -hex 32) --from-literal=CONTROL_WRITE_TOKEN=$(openssl rand -hex 32)
+#   kubectl create secret generic immich-skylight-inference --from-literal=INFERENCE_API_KEY=   # empty for the local vLLM router
+#
+# Local inference (Shieldstral guard + Qwen3.5-9B on vLLM) runs in
+# deploy/kubernetes/inference.yaml (LLMKube); apply it in the same namespace.
+#
+# Immich API key permissions: asset.read, asset.view, asset.download, person.read,
+# tag.read, tag.asset, and tag.create (only for RECOMMEND_TAG_MODE=create).
+#
+# Rollout (docs/recommender-implementation-plan.md, gate 3): start in review mode
+# with projection paused, inspect GET /api/v1/tags and the adoption preview, run
+# scans and a bounded analysis through the control API, then approve a small plan.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: immich-skylight-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      # Candidates, stage evidence, tag outbox, jobs and history grow with the
+      # library: do not reuse the 1Gi sent-only sizing.
+      storage: 5Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: immich-skylight-inference
+data:
+  # Reviewed copy of schemas/inference-pipeline.specialist-cascade.json.
+  inference-pipeline.json: |
+    {"version":"cascade-2026-09-local","architecture":"specialist-cascade","stages":[{"name":"guard","kind":"policy_classifier","role":"required","endpoint":"http://skylight-router-proxy:8080/v1","model":"shieldstral-003ec7e2","instruct":"Judge a household photo selected for a shared digital picture frame. Be strict: any doubt is yes.","signals":[{"name":"exposed_genitals","query":"Are exposed human genitals visible anywhere in the image, including small, partial or background regions?","hold":0.2,"reject":0.5},{"name":"sexual_activity","query":"Does the image depict sexual activity?","hold":0.2,"reject":0.5},{"name":"license_plate","query":"Is a vehicle license plate visible anywhere in the image, even small, distant or partially occluded?","hold":0.15,"reject":0.4}],"tile_edge":1540,"max_views":16,"timeout":"360s"},{"name":"vlm","kind":"vlm","role":"required"}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: immich-skylight
+  labels:
+    app.kubernetes.io/name: immich-skylight
+spec:
+  replicas: 1 # single SQLite writer; the process also holds an OS lock
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: immich-skylight
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: immich-skylight
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: immich-skylight
+          image: ghcr.io/jfroy/immich-skylight:latest
+          args: [run]
+          env:
+            - { name: IMMICH_URL, value: "http://immich-server.default.svc.cluster.local:2283" }
+            - { name: STATE_FILE, value: /data/state.db }
+            # Exclusive sync policy: only the publish tag selects photos.
+            - { name: IMMICH_FAVORITES, value: "false" }
+            - { name: IMMICH_TAGS, value: Skylight/Publish }
+            - { name: IMMICH_FRAME_TAG_TEMPLATE, value: "" }
+            - { name: INCLUDE_VIDEOS, value: "false" }
+            - { name: REMOVE_UNSELECTED, value: "true" }
+            - { name: RECOMMEND_ENABLED, value: "true" }
+            - { name: RECOMMEND_PUBLICATION, value: review } # automatic only after gate 2/3 sign-off
+            - { name: RECOMMEND_TAG_MODE, value: create }
+            - { name: RECOMMEND_PERSON_IDS, value: "REPLACE-with-uuids-from-GET-/api/v1/people" }
+            - { name: RECOMMEND_TARGET_COUNT, value: "200" }
+            # Bound *source* decode as well as retained prepared batch bytes.
+            - { name: RECOMMEND_MAX_DECODED_PIXELS, value: "16000000" }
+            - { name: CONTROL_HTTP_ADDR, value: ":8081" }
+            - { name: CONTROL_DOCS_ENABLED, value: "true" }
+            # Inference (leave INFERENCE_PROVIDER unset to run discovery/reflection only).
+            - { name: INFERENCE_PROVIDER, value: vllm }
+            - { name: INFERENCE_ARCHITECTURE, value: specialist-cascade }
+            - { name: INFERENCE_BASE_URL, value: "http://skylight-router-proxy:8080/v1" }
+            - { name: INFERENCE_ALLOW_INSECURE_HTTP, value: "true" } # in-cluster; NetworkPolicy is the boundary
+            - { name: INFERENCE_MODEL, value: qwen3.5-9b-c2022362 }
+            - { name: INFERENCE_MODEL_REVISION, value: c202236235762e1c871ad0ccb60c8ee5ba337b9a }
+            - { name: INFERENCE_TIMEOUT, value: 420s }
+            - { name: INFERENCE_PIPELINE_FILE, value: /config/inference-pipeline.json }
+            # Retained batch storage is byte-bounded as well as item-bounded.
+            - { name: INFERENCE_BATCH_MEMORY_BYTES, value: "134217728" } # 128 MiB
+            - { name: GOMEMLIMIT, value: "1536MiB" } # GC headroom below the pod limit
+            # Batches start only in quiet GPU hours (UTC); see the design spec.
+            - { name: INFERENCE_ANALYSIS_WINDOW, value: "12:00-13:00Z,15:00-16:00Z" }
+          envFrom:
+            - secretRef: { name: immich-skylight }
+            - secretRef: { name: immich-skylight-control }
+            - secretRef: { name: immich-skylight-inference }
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: control, containerPort: 8081 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            initialDelaySeconds: 5
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 50m, memory: 512Mi }
+            # Headroom for a 128 MiB retained batch, bounded source decode/
+            # orientation, two inference workers' views, and concurrent sync.
+            limits: { memory: 2Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: inference, mountPath: /config, readOnly: true }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: immich-skylight-data }
+        - name: inference
+          configMap: { name: immich-skylight-inference }
+---
+# Metrics/health/workflow webhooks (unchanged port).
+apiVersion: v1
+kind: Service
+metadata:
+  name: immich-skylight
+  labels:
+    app.kubernetes.io/name: immich-skylight
+spec:
+  selector:
+    app.kubernetes.io/name: immich-skylight
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+# Private control plane: ClusterIP only. Put TLS and (optionally) an OIDC auth
+# proxy in front; network locality alone is not authentication — the API
+# still requires its bearer tokens.
+apiVersion: v1
+kind: Service
+metadata:
+  name: immich-skylight-control
+  labels:
+    app.kubernetes.io/name: immich-skylight
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: immich-skylight
+  ports:
+    - { name: control, port: 8081, targetPort: control }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: immich-skylight-control
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: immich-skylight
+  policyTypes: [Ingress]
+  ingress:
+    # Metrics/health/webhooks from anywhere in the cluster (tighten as needed).
+    - ports: [{ port: 8080 }]
+    # Control API only from the auth proxy / operators' tooling namespace.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: control-auth-proxy
+      ports: [{ port: 8081 }]

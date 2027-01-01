@@ -33,6 +33,7 @@ COPY --from=build /out/immich-skylight /immich-skylight
 USER nonroot:nonroot
 ENV STATE_FILE=/data/state.db \
     HTTP_ADDR=:8080
-EXPOSE 8080
+# 8080: metrics/health/workflow webhooks. 8081: control API (RECOMMEND_ENABLED).
+EXPOSE 8080 8081
 ENTRYPOINT ["/immich-skylight"]
 CMD ["run"]

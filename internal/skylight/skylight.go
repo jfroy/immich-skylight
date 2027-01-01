@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sebrandon1/go-skylight/lib"
@@ -59,7 +60,7 @@ type Client struct {
 
 	mu     sync.Mutex
 	c      *lib.Client
-	expiry time.Time
+	expiry atomic.Int64 // Unix time after which the session must be renewed
 }
 
 // New creates a client. No network calls are made until first use.
@@ -87,7 +88,9 @@ func New(o Options) (*Client, error) {
 		lib.WithLogger(o.Logger.With("component", "go-skylight")),
 		lib.WithRetry(3, 500*time.Millisecond, 10*time.Second),
 	)
-	return &Client{o: o, opts: opts}, nil
+	c := &Client{o: o}
+	c.opts = append(opts, lib.WithTokenExchange(c.exchange))
+	return c, nil
 }
 
 // Authenticate ensures a usable session exists.
@@ -186,24 +189,22 @@ func (c *Client) withAuthRetry(ctx context.Context, fn func(*lib.Client) error) 
 func (c *Client) client(ctx context.Context, force bool) (*lib.Client, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.c != nil && !force && time.Now().Before(c.expiry) {
+	if c.c != nil && !force && time.Now().Unix() < c.expiry.Load() {
 		return c.c, nil
 	}
 
 	ctx, span := tracer.Start(ctx, "skylight.Authenticate", trace.WithAttributes(attribute.Bool("force", force)))
 	defer span.End()
 
-	now := time.Now()
 	_, refresh, _ := c.o.Store.Tokens()
 
 	// 1. Refresh token, if we have one.
 	if refresh != "" {
 		lc, err := lib.NewClientWithRefreshToken(refresh, c.o.Fingerprint, c.opts...)
 		if err == nil {
-			c.metric(ctx, "refresh", "success")
-			return c.adopt(lc, lc.APIToken, lc.RefreshToken, now.Add(defaultTTL))
+			c.c = lc
+			return lc, nil
 		}
-		c.metric(ctx, "refresh", "failure")
 		c.o.Logger.Warn("skylight refresh failed; falling back to password login", "err", redact(err))
 	}
 
@@ -212,7 +213,7 @@ func (c *Client) client(ctx context.Context, force bool) (*lib.Client, error) {
 	if err != nil {
 		c.metric(ctx, "login", "failure")
 		recordErr(span, err)
-		return nil, fmt.Errorf("skylight login: %w", err)
+		return nil, &sessionError{fmt.Errorf("skylight login: %w", err)}
 	}
 	c.metric(ctx, "login", "success")
 	// UserID is not used for bearer-authenticated calls; the fingerprint is a
@@ -223,25 +224,56 @@ func (c *Client) client(ctx context.Context, force bool) (*lib.Client, error) {
 		return nil, err
 	}
 	lc.RefreshToken = tok.RefreshToken
+	if err := c.save(tok); err != nil {
+		return nil, err
+	}
+	c.c = lc
+	return lc, nil
+}
+
+// exchange renews the session for go-skylight, both when a client is built and
+// when the library meets a 401 by itself. Refresh tokens are single-use, so
+// every new one is stored here. It must not take c.mu: client may hold it.
+func (c *Client) exchange(refresh, fingerprint string) (*lib.OAuthTokenResponse, error) {
+	tok, err := lib.RefreshOAuthToken(refresh, fingerprint)
+	if err == nil {
+		if tok.RefreshToken == "" { // not rotated: the old one stays valid
+			tok.RefreshToken = refresh
+		}
+		err = c.save(tok)
+	}
+	if err != nil {
+		c.metric(context.Background(), "refresh", "failure")
+		return nil, &sessionError{err}
+	}
+	c.metric(context.Background(), "refresh", "success")
+	return tok, nil
+}
+
+// sessionError is a failure to obtain a session. The API request that needed
+// the session was not accepted.
+type sessionError struct{ err error }
+
+func (e *sessionError) Error() string { return e.err.Error() }
+func (e *sessionError) Unwrap() error { return e.err }
+
+// defaultTTL is used when the token endpoint does not report expires_in.
+// Refresh is cheap, so stay short.
+const defaultTTL = 50 * time.Minute
+
+// save persists newly issued tokens and records when to renew them.
+func (c *Client) save(tok *lib.OAuthTokenResponse) error {
 	ttl := time.Duration(tok.ExpiresIn) * time.Second
 	if ttl <= 0 {
 		ttl = defaultTTL
 	}
-	return c.adopt(lc, tok.AccessToken, tok.RefreshToken, now.Add(ttl))
-}
-
-// defaultTTL is used when the token endpoint does not report expires_in
-// (NewClientWithRefreshToken discards it). Refresh is cheap, so stay short.
-const defaultTTL = 50 * time.Minute
-
-func (c *Client) adopt(lc *lib.Client, access, refresh string, expiry time.Time) (*lib.Client, error) {
-	// Refresh a minute early to avoid racing expiry mid-pass.
-	c.expiry = expiry.Add(-time.Minute)
-	c.c = lc
-	if err := c.o.Store.SaveTokens(access, refresh, c.expiry); err != nil {
-		return nil, fmt.Errorf("persisting skylight tokens: %w", err)
+	// Renew a minute early to avoid racing expiry mid-pass.
+	expiry := time.Now().Add(ttl - time.Minute)
+	if err := c.o.Store.SaveTokens(tok.AccessToken, tok.RefreshToken, expiry); err != nil {
+		return fmt.Errorf("persisting skylight tokens: %w", err)
 	}
-	return lc, nil
+	c.expiry.Store(expiry.Unix())
+	return nil
 }
 
 func (c *Client) metric(ctx context.Context, kind, result string) {
@@ -295,8 +327,4 @@ func SetAuthBaseURL(base string) {
 }
 
 // ExpireForTest marks the current session expired so the next call refreshes.
-func (c *Client) ExpireForTest() {
-	c.mu.Lock()
-	c.expiry = time.Time{}
-	c.mu.Unlock()
-}
+func (c *Client) ExpireForTest() { c.expiry.Store(0) }

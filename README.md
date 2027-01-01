@@ -30,19 +30,29 @@ Un-favorite it → optionally removed from the frame.
    handles HEIC/RAW conversion and is plenty for a frame's display. `fullsize` and
    `original` are available; anything Skylight can't accept, or anything over
    `MAX_UPLOAD_BYTES`, falls back to the next smaller rendition. Videos (opt-in, Frame
-   Plus only) use Immich's transcoded playback file, falling back to the original.
+   Plus only) use Immich's transcoded playback file, falling back to the original. An
+   asset with no rendition under the limit is skipped with one warning; the pass still
+   succeeds. For videos this usually means Immich made no transcode: enable transcoding
+   (Administration → Video Transcoding) or limit its bitrate.
 3. **Upload** – via [go-skylight](https://github.com/sebrandon1/go-skylight): headless
    OAuth login with your email/password, `POST /api/upload_url` for a pre-signed URL,
    then a direct `PUT` of the bytes. This daemon owns the credential lifecycle: refresh
    tokens are persisted and rotated, sessions refresh proactively before expiry, a 401
    triggers one re-auth + retry, and if refresh fails it re-logs-in with your password.
 4. **Remember** – every uploaded asset is committed to a SQLite database (`state.db`,
-   pure-Go driver, WAL mode) with its per-frame Skylight message IDs, so nothing is ever
-   sent twice and photos can be deleted later. Each upload is its own transaction; a
-   crash mid-pass cannot lose or duplicate a record.
+   pure-Go driver, WAL mode) with its per-frame Skylight message IDs, so photos are not
+   re-sent on later passes and can be deleted later. Each upload is recorded in its own
+   transaction, but a local transaction cannot make a remote write exactly-once: if the
+   process dies (or the network fails) after Skylight accepted an upload and before it is
+   recorded, the outcome is unknown. Without the recommender such an upload may be sent
+   again on the next pass; with it enabled, uploads are journaled and an unknown outcome
+   holds that photo on that frame until an operator records a verified resolution
+   (`POST /api/v1/sync/unknown-outcomes/{id}/resolve`).
 5. **Reverse sync** (optional, `REMOVE_UNSELECTED=true`) – photos no longer
    favorited/tagged in Immich are deleted from the frame(s) they are no longer selected
-   for, so re-tagging a photo from one frame's tag to another's moves it.
+   for, so re-tagging a photo from one frame's tag to another's moves it. If a selected
+   tag itself is deleted in Immich, passes fail and remove nothing until the tag exists
+   again.
 6. **Push** (optional) – an Immich Workflow with the *Asset Tagged* trigger and the
    *Webhook* action can `POST` to `/webhook` so new photos land within seconds instead
    of waiting for the next poll. See [Instant sync](#instant-sync-with-immich-workflows).
@@ -147,13 +157,13 @@ All configuration is via environment variables.
 
 | Variable | Default | Description |
 |---|---|---|
-| `IMMICH_URL` | — | Immich server URL. **Required.** |
+| `IMMICH_URL` | — | Immich server URL. **Required.** Immich **4.0 or later**; the daemon refuses to search an older server. |
 | `IMMICH_API_KEY` | — | Immich API key (Account Settings → API Keys). **Required.** See [API key permissions](#immich-api-key-permissions). |
 | `IMMICH_FAVORITES` | `true` | Sync favorited photos. |
-| `IMMICH_TAGS` | — | Comma-separated tag names or full paths (`Skylight`, `Family/Skylight`). Case-insensitive. Any listed tag qualifies. |
+| `IMMICH_TAGS` | — | Comma-separated tag names or full paths (`Skylight`, `Family/Skylight`). Case-insensitive. Any listed tag qualifies (a photo needs only one of them), including photos carrying a child tag. |
 | `IMMICH_IMAGE_SOURCE` | `preview` | `preview` (~1440px JPEG), `fullsize`, or `original`. Falls back down the chain if unavailable/unsupported. |
 | `INCLUDE_VIDEOS` | `false` | Also send videos. Requires Skylight **Frame Plus**. Immich's transcoded playback (H.264 MP4) is preferred over the original since it is usually far smaller. |
-| `MAX_UPLOAD_BYTES` | `25M` | Cap per upload (Skylight's documented limit). Accepts `K`/`M`/`G` suffixes. A rendition over the cap falls through to the next smaller one (`original → fullsize → preview`, `playback → original`); if none fits the asset is skipped with a warning and counted as `too_large`. |
+| `MAX_UPLOAD_BYTES` | `25M` | Cap per upload (Skylight's documented limit). Accepts `K`/`M`/`G` suffixes. A rendition over the cap falls through to the next smaller one (`original → fullsize → preview`, `playback → original`); if none fits the asset is skipped with a warning (once per run) and counted as `too_large`, not as a failure. |
 | `PRUNE_FRAME_TAGS` | `false` | Delete a frame's tag from Immich once the frame is no longer a sync target. Needs `tag.delete`. |
 | `IMMICH_FRAME_TAG_TEMPLATE` | `Skylight/{{ .Name }}` | Go `text/template` rendered per target frame (`.Name`, `.ID`) giving an Immich tag path; assets with that tag go only to that frame. The tags are created at startup. Set empty to disable. |
 | `SKYLIGHT_EMAIL` / `SKYLIGHT_PASSWORD` | — | Your Skylight account. **Required.** |
@@ -182,10 +192,17 @@ Create the key with only these permissions (Immich → Account Settings → API 
 | `asset.download` | `GET /assets/{id}/original` — `IMMICH_IMAGE_SOURCE=original`, videos, and `fullsize` when Immich redirects to the original |
 | `tag.read` | `GET /tags` — resolving `IMMICH_TAGS` |
 | `tag.create` | `PUT /tags` — upserting the per-frame tags (`IMMICH_FRAME_TAG_TEMPLATE`). Not needed if that is disabled. |
-| `tag.update` | `PUT /tags/{id}` — renaming a frame tag when its frame is renamed in Skylight. Optional; without it a frame rename fails at startup with a clear error. |
+| `tag.update` | `PATCH /tags/{id}` — renaming a frame tag when its frame is renamed in Skylight. Optional; without it a frame rename fails at startup with a clear error. |
 | `tag.delete` | `DELETE /tags/{id}` — only with `PRUNE_FRAME_TAGS=true`. |
+| `person.read` | `GET /people`, `GET /people/{id}` — **recommender only**: listing and validating `RECOMMEND_PERSON_IDS` |
+| `tag.asset` | `PUT`/`DELETE /tags/{id}/assets` — **recommender only**: membership of its two managed tags |
 
-The key never modifies assets; it only reads them and manages the tags it created.
+The key never modifies asset content or metadata. Without the recommender it only
+manages the tags it created. **With the recommender enabled it also changes the tag
+membership of assets**, but only for its two managed tags (`Skylight/Candidates`,
+`Skylight/Publish`); it never deletes tags or assets and never touches other tags.
+`tag.create` is needed only with `RECOMMEND_TAG_MODE=create`; verify permission names
+against your Immich version.
 
 #### Frame tag lifecycle
 
@@ -205,7 +222,7 @@ be set (all three are on by default via favorites + the frame tag template).
 
 ### Instant sync with Immich Workflows
 
-Polling (`SYNC_INTERVAL`) always runs, but Immich ≥ 3.2 can push. Set `WEBHOOK_SECRET`
+Polling (`SYNC_INTERVAL`) always runs, but Immich can also push. Set `WEBHOOK_SECRET`
 to a random string, expose the `http` port to Immich (in-cluster Service / Compose
 network is enough; no ingress needed), then in Immich → *Utilities → Workflows* create:
 
@@ -254,8 +271,11 @@ picked up on the next poll.
 |---|---|
 | `run` | Daemon: sync every `SYNC_INTERVAL` until SIGINT/SIGTERM. |
 | `sync` | Single pass, then exit (for cron). |
-| `frames` | Log in and print frame IDs/names. Only needs `SKYLIGHT_EMAIL`/`SKYLIGHT_PASSWORD`; read-only. |
+| `frames` | Log in and print frame IDs/names. Only needs `SKYLIGHT_EMAIL`/`SKYLIGHT_PASSWORD`; read-only (safe while the daemon runs). |
 | `version` | Print version/commit/date. |
+
+Only one process may write `state.db` (an OS lock enforces it): run `sync` only when the
+daemon is stopped. Recommender operations have no subcommands; use the control API.
 
 ## Notes
 
@@ -269,15 +289,113 @@ picked up on the next poll.
 - If Skylight changes its login flow, `frames`/`run` will fail at "skylight login";
   check for a newer [go-skylight](https://github.com/sebrandon1/go-skylight) and bump it
   (`go get github.com/sebrandon1/go-skylight@main`). Renovate is configured to propose this.
+  Its `v1.0.0` tag is older than the `v0.2.x` releases, so do not use `@latest`.
 - Readiness (`/readyz`) turns green only after Immich and Skylight auth and frame
   resolution succeed, so a bad secret shows up as a never-ready pod rather than a crash loop.
+
+## Photo recommender (opt-in)
+
+With `RECOMMEND_ENABLED=true` the daemon maintains a people-aware, safety-gated
+collection (default 200 photos, 25% weekly rotation, 28-day repeat cooldown) as **two
+global Immich tags**:
+
+- `Skylight/Candidates` — every metadata-qualified photo of the configured people
+  (including pending, held and rejected ones). *Consideration, never approval*; it must
+  never be a sync selector.
+- `Skylight/Publish` — the committed, approved selection. The existing sync engine reads
+  it through `IMMICH_TAGS` and delivers it to every configured frame; the recommender
+  itself has no Skylight client.
+
+Design: [docs/recommender-design.md](docs/recommender-design.md). Implementation plan and
+release gates: [docs/recommender-implementation-plan.md](docs/recommender-implementation-plan.md).
+
+### Enable
+
+Use the exclusive sync policy (validated at startup): `IMMICH_FAVORITES=false`,
+`IMMICH_TAGS=Skylight/Publish`, `IMMICH_FRAME_TAG_TEMPLATE=` (empty),
+`INCLUDE_VIDEOS=false`, `REMOVE_UNSELECTED=true`. Set `RECOMMEND_PERSON_IDS` (UUIDs;
+list them with `GET /api/v1/people`) and the control tokens. All settings are in
+[`.env.example`](.env.example); the Kubernetes profiles are
+[`deploy/kubernetes/recommender.yaml`](deploy/kubernetes/recommender.yaml) and
+[`deploy/kubernetes/inference.yaml`](deploy/kubernetes/inference.yaml). The Compose
+example runs sync only.
+
+Without an analyzer (`INFERENCE_PROVIDER=none`) the recommender discovers and reflects
+candidates but approves nothing.
+
+**Local inference (recommended for family libraries):** `INFERENCE_PROVIDER=vllm` with
+the `specialist-cascade` pipeline. [`deploy/kubernetes/inference.yaml`](deploy/kubernetes/inference.yaml)
+runs two models on stock vLLM under the [LLMKube](https://github.com/defilantech/llmkube)
+operator: a [Shieldstral](https://huggingface.co/mistralai/Shieldstral-1.0-3B) policy
+classifier that screens every photo (tile by tile) for exposed genitals, sexual activity
+and license plates, and [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) for the full
+assessment of the photos that pass. Both share one GPU through a `ModelPool` (at most
+one loaded at a time); the daemon analyzes in batches (all screening, then all VLM
+calls) and waits out model swaps. On a shared GPU, set `INFERENCE_ANALYSIS_WINDOW` to
+quiet UTC hours. Until LLMKube can reclaim an idle pool to zero, scale the resident
+model down after a sweep (`kubectl scale inferenceservice/skylight-vlm --replicas=0`).
+
+**Remote inference:** `INFERENCE_PROVIDER=openai-compatible` calls an OpenAI-compatible
+endpoint; rate limits belong to the endpoint or an inference gateway in front
+of it (for example LiteLLM). Remote inference sends sanitized pixels only (no names,
+IDs, EXIF or filenames), but a photo later rejected for nudity may already have been
+sent.
+
+### Control API
+
+A separate listener (`CONTROL_HTTP_ADDR`, default `:8081`) serves the authenticated
+OpenAPI 3.1 API (`api/openapi.yaml`, bindings generated with [ogen](https://ogen.dev)),
+the spec at `/openapi.json` and bundled Swagger UI at `/docs/` (browser asks for a
+password: use a control token). Reads accept either token; mutations need
+`CONTROL_WRITE_TOKEN`. Every mutation needs an `Idempotency-Key`;
+plan apply and tag adoption also need `If-Match`.
+
+```bash
+T=$CONTROL_WRITE_TOKEN; API=http://127.0.0.1:8081/api/v1
+curl -sH "Authorization: Bearer $T" $API/status
+curl -sH "Authorization: Bearer $T" -H "Idempotency-Key: scan-$(date +%s)" -H 'Content-Type: application/json' \
+  -d '{"kind":"full"}' $API/scans                          # 202 + Location: /api/v1/jobs/{id}
+curl -sH "Authorization: Bearer $T" -H "Idempotency-Key: plan-$(date +%s)" -H 'Content-Type: application/json' \
+  -d '{"kind":"auto"}' $API/plans                          # preview; result has plan_id + etag
+curl -sH "Authorization: Bearer $T" -H "Idempotency-Key: apply-$(date +%s)" -H "If-Match: $ETAG" \
+  -X POST $API/plans/$PLAN_ID/apply                        # tag projection; sync delivers
+```
+
+### Modes and safeguards
+
+| | Candidate tag | Publish tag | Skylight | Epochs/history |
+|---|---|---|---|---|
+| `DRY_RUN=true` | not written | not written | not written | not consumed |
+| `RECOMMEND_PUBLICATION=review` (default) | written | only after an operator applies a previewed plan | by sync | consumed on apply |
+| `RECOMMEND_PUBLICATION=automatic` | written | initial fill after the bootstrap sweep, refills, weekly rotation | by sync | consumed by rotation |
+
+- **Pause** (`POST /api/v1/control/pause`) freezes routine projection; urgent revocations
+  (a newly unsafe, unsuitable, deleted or re-identified photo) are still removed unless
+  `all_writes` is paused. Disabling the recommender freezes tags; nothing is cleared.
+- **Adoption:** a pre-existing nonempty managed tag, or a legacy tracked frame inventory
+  that the new selector would remove, requires an approved `POST /api/v1/tag-adoptions`.
+  Manual changes to managed tags are drift and never authorize delivery.
+- **Sync guard:** sync delivers only members of the last completed projection with
+  current approvals, uploads exactly the approved sanitized bytes (digest-checked), removes
+  a rotated-out photo from a frame only after its replacement landed there, and removes
+  revoked photos immediately.
+- **Unknown remote outcomes** (a Skylight upload that may have been accepted) are held,
+  never blindly retried; see `GET /api/v1/sync/status`.
+- The API cannot change providers, override safety holds or enable automatic
+  publication: those come from deployment configuration.
 
 ## Development
 
 ```bash
 make lint test                    # vet, gofmt, race tests against fake Immich + Skylight servers
 make migration NAME=add_widgets   # scaffold migrations/sqlite/00000N_add_widgets.{up,down}.sql
+make generate                     # ogen bindings (internal/api/oas) + schemas/assessment-v2.schema.json
+make check-generated              # CI: fail if generated code drifted from api/openapi.yaml
 ```
+
+The control API is spec-first: edit `api/openapi.yaml`, run `make generate`, then
+implement the generated `oas.Handler` methods in `internal/api`. ogen is pinned through
+the `tool` directive in `go.mod`.
 
 Migrations use [golang-migrate](https://github.com/golang-migrate/migrate) with the
 `iofs` source (files embedded via `migrations/embed.go`) and its cgo-free sqlite driver.

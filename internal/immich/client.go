@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -38,6 +39,9 @@ var (
 	ErrUnauthorized = errors.New("immich: unauthorized")
 	ErrForbidden    = errors.New("immich: forbidden")
 	ErrNotFound     = errors.New("immich: not found")
+	// ErrUnsupportedServer is returned before any search on a server older
+	// than MinServerVersion.
+	ErrUnsupportedServer = errors.New("immich: unsupported server version")
 )
 
 // Error is a non-2xx response.
@@ -53,7 +57,9 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("immich: %s %s: %d %s", e.Method, e.Path, e.StatusCode, e.Message)
 }
 
-// Is maps status codes onto the sentinel errors.
+// Is maps responses onto the sentinel errors. Immich answers 400, not 404,
+// for an entity that does not exist or that the key's user cannot reach; a
+// key that lacks a permission gets 403 instead.
 func (e *Error) Is(target error) bool {
 	switch target {
 	case ErrUnauthorized:
@@ -61,9 +67,15 @@ func (e *Error) Is(target error) bool {
 	case ErrForbidden:
 		return e.StatusCode == http.StatusForbidden
 	case ErrNotFound:
-		return e.StatusCode == http.StatusNotFound
+		return e.StatusCode == http.StatusNotFound || e.StatusCode == http.StatusBadRequest && missingEntity(e.Message)
 	}
 	return false
+}
+
+// missingEntity recognizes Immich's messages for an absent or inaccessible
+// entity: "Not found or no <permission> access" and "<Entity> not found".
+func missingEntity(msg string) bool {
+	return strings.HasPrefix(msg, "Not found or no ") || strings.HasSuffix(msg, " not found")
 }
 
 // Options configures New.
@@ -90,6 +102,10 @@ type Client struct {
 	ua         string
 	maxRetries int
 	maxBytes   int64
+	// searchOK is set once the server is known to be at least
+	// MinServerVersion. An unsupported server is re-checked on the next
+	// search, so upgrading Immich recovers without a restart.
+	searchOK *atomic.Bool
 }
 
 // New validates options and returns a client. No network calls are made.
@@ -112,6 +128,7 @@ func New(o Options) (*Client, error) {
 		ua:         cmpOr(o.UserAgent, "immich-skylight"),
 		maxRetries: cmpOr(o.MaxRetries, 3),
 		maxBytes:   cmpOr(o.MaxDownloadBytes, 512<<20),
+		searchOK:   new(atomic.Bool),
 	}, nil
 }
 
@@ -123,19 +140,49 @@ func cmpOr[T comparable](v, def T) T {
 	return v
 }
 
-// Asset is the subset of AssetResponseDto the sync needs.
+// Asset is the subset of AssetResponseDto the sync and recommender need.
 type Asset struct {
-	ID               string    `json:"id"`
-	Type             string    `json:"type"` // IMAGE or VIDEO
-	OriginalMimeType string    `json:"originalMimeType"`
-	OriginalFileName string    `json:"originalFileName"`
-	Checksum         string    `json:"checksum"`
-	IsFavorite       bool      `json:"isFavorite"`
-	IsTrashed        bool      `json:"isTrashed"`
+	ID               string  `json:"id"`
+	Type             string  `json:"type"` // IMAGE or VIDEO
+	OriginalMimeType string  `json:"originalMimeType"`
+	OriginalFileName string  `json:"originalFileName"`
+	Checksum         string  `json:"checksum"`
+	Thumbhash        *string `json:"thumbhash"`
+	IsFavorite       bool    `json:"isFavorite"`
+	IsTrashed        bool    `json:"isTrashed"`
+	IsOffline        bool    `json:"isOffline"`
+	// Visibility is timeline, archive, hidden or locked.
+	Visibility       string    `json:"visibility"`
 	FileCreatedAt    time.Time `json:"fileCreatedAt"`
-	ExifInfo         struct {
-		Description string `json:"description"`
+	LocalDateTime    time.Time `json:"localDateTime"`
+	UpdatedAt        time.Time `json:"updatedAt"`
+	LivePhotoVideoID *string   `json:"livePhotoVideoId"`
+	DuplicateID      *string   `json:"duplicateId"`
+	// People is present when requested (withPeople) or on detail reads; nil
+	// means the server did not report people, not that none were recognized.
+	People   []AssetPerson `json:"people"`
+	Stack    *AssetStack   `json:"stack"`
+	ExifInfo struct {
+		Description      string     `json:"description"`
+		DateTimeOriginal *time.Time `json:"dateTimeOriginal"`
+		TimeZone         *string    `json:"timeZone"`
+		ExifImageWidth   *float64   `json:"exifImageWidth"`
+		ExifImageHeight  *float64   `json:"exifImageHeight"`
 	} `json:"exifInfo"`
+}
+
+// AssetPerson is a recognized person on an asset.
+type AssetPerson struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	IsHidden bool   `json:"isHidden"`
+}
+
+// AssetStack describes stack membership.
+type AssetStack struct {
+	ID             string `json:"id"`
+	PrimaryAssetID string `json:"primaryAssetId"`
+	AssetCount     int    `json:"assetCount"`
 }
 
 // Description returns the user-visible caption, if any.
@@ -243,7 +290,7 @@ func (c *Client) RenameTag(ctx context.Context, id, name string) error {
 	}
 	ctx, span := tracer.Start(ctx, "immich.RenameTag", trace.WithAttributes(attribute.String("tag_id", id), attribute.String("name", name)))
 	defer span.End()
-	return recordErr(span, c.do(ctx, http.MethodPut, "/api/tags/"+url.PathEscape(id), map[string]any{"name": name}, nil))
+	return recordErr(span, c.do(ctx, http.MethodPatch, "/api/tags/"+url.PathEscape(id), map[string]any{"name": name}, nil))
 }
 
 // DeleteTag deletes a tag; Immich unlinks it from its assets. Deleting a tag
@@ -261,9 +308,125 @@ func (c *Client) DeleteTag(ctx context.Context, id string) error {
 // Query selects assets for Assets. Zero-valued fields are omitted.
 type Query struct {
 	IsFavorite bool
-	TagIDs     []string
+	// TagIDs matches assets carrying any of these tags (or their
+	// descendants).
+	TagIDs []string
 	// IncludeVideo keeps VIDEO assets; IMAGE assets are always included.
 	IncludeVideo bool
+
+	// PersonIDs matches assets showing any of these people.
+	PersonIDs []string
+	// Type restricts results server-side ("IMAGE"); results are still
+	// validated locally.
+	Type string
+	// Visibility restricts results server-side (e.g. "timeline").
+	Visibility string
+	// UpdatedAfter/UpdatedBefore bound the server-side update time
+	// (inclusive).
+	UpdatedAfter, UpdatedBefore time.Time
+	// WithPeople requests recognized people on each asset.
+	WithPeople bool
+	// Unstacked restricts results to assets outside any stack. Results never
+	// carry Asset.Stack, so this is how a search tells stack members apart.
+	Unstacked bool
+	// Size is the page size (default 1000).
+	Size int
+}
+
+// MinServerVersion is the oldest Immich server the client searches. The
+// client is written against the v4 API only. Refusing older servers matters
+// most for search: one that ignored the filter would return the whole
+// library.
+var MinServerVersion = ServerVersion{Major: 4}
+
+// body is the MetadataSearchDto for q. Conditions go in the structured
+// filter; Immich has deprecated the flat fields and rejects requests that
+// mix the two.
+func (q Query) body(cursor string) map[string]any {
+	// The filter includes trashed assets unless asked not to.
+	filter := map[string]any{"trashedAt": map[string]any{"eq": nil}}
+	if q.IsFavorite {
+		filter["isFavorite"] = map[string]any{"eq": true}
+	}
+	if len(q.TagIDs) > 0 {
+		filter["tagIds"] = map[string]any{"any": q.TagIDs}
+	}
+	if len(q.PersonIDs) > 0 {
+		filter["personIds"] = map[string]any{"any": q.PersonIDs}
+	}
+	if q.Type != "" {
+		filter["type"] = map[string]any{"eq": q.Type}
+	}
+	if q.Visibility != "" {
+		filter["visibility"] = map[string]any{"eq": q.Visibility}
+	}
+	if !q.UpdatedAfter.IsZero() || !q.UpdatedBefore.IsZero() {
+		updated := map[string]any{}
+		if !q.UpdatedAfter.IsZero() {
+			updated["gte"] = q.UpdatedAfter.UTC().Format(time.RFC3339Nano)
+		}
+		if !q.UpdatedBefore.IsZero() {
+			updated["lte"] = q.UpdatedBefore.UTC().Format(time.RFC3339Nano)
+		}
+		filter["updatedAt"] = updated
+	}
+	body := map[string]any{"size": cmpOr(q.Size, 1000), "withExif": true, "filter": filter}
+	if cursor != "" {
+		body["cursor"] = cursor
+	}
+	if q.WithPeople {
+		body["withPeople"] = true
+	}
+	if q.Unstacked {
+		body["withStacked"] = false
+	}
+	return body
+}
+
+// Page is one page of search results.
+type Page struct {
+	Items []Asset
+	// Next is Immich's opaque cursor for the following page; "" at the end.
+	Next string
+}
+
+// checkSearch fails with ErrUnsupportedServer on a server older than
+// MinServerVersion. A supported version is cached.
+func (c *Client) checkSearch(ctx context.Context) error {
+	if c.searchOK.Load() {
+		return nil
+	}
+	v, err := c.Version(ctx)
+	if err != nil {
+		return fmt.Errorf("immich: reading server version: %w", err)
+	}
+	if !v.AtLeast(MinServerVersion.Major, MinServerVersion.Minor) {
+		return fmt.Errorf("%w: Immich %s, need >= %d.%d", ErrUnsupportedServer, v, MinServerVersion.Major, MinServerVersion.Minor)
+	}
+	c.searchOK.Store(true)
+	return nil
+}
+
+// SearchPage fetches one page of metadata-search results. cursor is "" for
+// the first page or a previous Page.Next. Items are returned unfiltered.
+func (c *Client) SearchPage(ctx context.Context, q Query, cursor string) (Page, error) {
+	if err := c.checkSearch(ctx); err != nil {
+		return Page{}, err
+	}
+	var p struct {
+		Assets struct {
+			Items      []Asset `json:"items"`
+			NextCursor *string `json:"nextCursor"`
+		} `json:"assets"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/search/metadata", q.body(cursor), &p); err != nil {
+		return Page{}, err
+	}
+	out := Page{Items: p.Assets.Items}
+	if p.Assets.NextCursor != nil {
+		out.Next = *p.Assets.NextCursor
+	}
+	return out, nil
 }
 
 // Assets streams every non-trashed asset matching q, newest first, fetching
@@ -275,30 +438,14 @@ func (c *Client) Assets(ctx context.Context, q Query) iter.Seq2[Asset, error] {
 			attribute.Bool("favorites", q.IsFavorite), attribute.Int("tag_count", len(q.TagIDs))))
 		defer span.End()
 
-		type page struct {
-			Assets struct {
-				Items      []Asset `json:"items"`
-				NextCursor *string `json:"nextCursor"`
-				NextPage   *string `json:"nextPage"` // pre-3.2 servers
-			} `json:"assets"`
-		}
-		// page is deprecated since Immich 3.2 (cursor replaces it) but harmless
-		// and keeps pre-3.2 servers working.
-		body := map[string]any{"page": 1, "size": 1000, "withExif": true, "withDeleted": false}
-		if q.IsFavorite {
-			body["isFavorite"] = true
-		}
-		if len(q.TagIDs) > 0 {
-			body["tagIds"] = q.TagIDs
-		}
-		pageNo, total := 1, 0
+		cursor, total := "", 0
 		for {
-			var p page
-			if err := c.do(ctx, http.MethodPost, "/api/search/metadata", body, &p); err != nil {
+			p, err := c.SearchPage(ctx, q, cursor)
+			if err != nil {
 				yield(Asset{}, recordErr(span, err))
 				return
 			}
-			for _, a := range p.Assets.Items {
+			for _, a := range p.Items {
 				if a.IsTrashed || (a.Type == "VIDEO" && !q.IncludeVideo) {
 					continue
 				}
@@ -308,17 +455,11 @@ func (c *Client) Assets(ctx context.Context, q Query) iter.Seq2[Asset, error] {
 					return
 				}
 			}
-			switch {
-			case p.Assets.NextCursor != nil && *p.Assets.NextCursor != "":
-				delete(body, "page")
-				body["cursor"] = *p.Assets.NextCursor
-			case p.Assets.NextPage != nil && *p.Assets.NextPage != "" && len(p.Assets.Items) > 0:
-				pageNo++
-				body["page"] = pageNo
-			default:
+			if p.Next == "" {
 				span.SetAttributes(attribute.Int("yielded", total))
 				return
 			}
+			cursor = p.Next
 		}
 	}
 }

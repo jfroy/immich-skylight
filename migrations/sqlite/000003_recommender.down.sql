@@ -1,0 +1,22 @@
+-- down: recommender
+DROP TABLE IF EXISTS sync_operation;
+DROP TABLE IF EXISTS recommend_schedule;
+DROP TABLE IF EXISTS recommend_history;
+DROP TABLE IF EXISTS recommend_revocation;
+DROP TABLE IF EXISTS recommend_snapshot_pair;
+DROP TABLE IF EXISTS recommend_snapshot_member;
+DROP TABLE IF EXISTS recommend_snapshot;
+DROP TABLE IF EXISTS recommend_selection;
+DROP TABLE IF EXISTS recommend_plan;
+DROP TABLE IF EXISTS recommend_tag_operation;
+DROP TABLE IF EXISTS recommend_membership;
+DROP TABLE IF EXISTS recommend_tag;
+DROP TABLE IF EXISTS recommend_job;
+DROP TABLE IF EXISTS recommend_stage_evidence;
+DROP TABLE IF EXISTS recommend_analysis;
+DROP TABLE IF EXISTS recommend_asset;
+DROP TABLE IF EXISTS recommend_scan;
+DROP TABLE IF EXISTS recommend_policy;
+DROP TABLE IF EXISTS recommend_control;
+DROP TABLE IF EXISTS api_audit;
+DROP TABLE IF EXISTS api_operation;
