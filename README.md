@@ -233,9 +233,10 @@ network is enough; no ingress needed), then in Immich → *Utilities → Workflo
   - Method: `POST`
   - Header name: `X-Webhook-Secret`, Header value: your secret
 
-Each hit schedules an immediate sync pass (coalesced if several arrive at once). The
-payload is only used as a nudge — the pass re-reads Immich as the source of truth — so a
-missed or duplicate webhook is harmless. Favoriting has no workflow trigger yet; it is
+A hit starts a sync pass at once, or 10 seconds after the previous pass if that is later,
+so tagging many photos doesn't cause a pass for each one. The payload is only used as a
+nudge — the pass re-reads Immich as the source of truth — so a missed or duplicate webhook
+is harmless. Favoriting has no workflow trigger yet; it is
 picked up on the next poll.
 
 ## Observability

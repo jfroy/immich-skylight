@@ -309,8 +309,9 @@ func leafOf(path string) string {
 	return path[strings.LastIndex(path, "/")+1:]
 }
 
-// Trigger requests an immediate sync pass from Run. It never blocks; if a
-// pass is already queued the request is coalesced.
+// Trigger requests a sync pass from Run: at once, or triggerGap after the
+// previous pass if that is later. It never blocks; if a pass is already queued
+// the request is coalesced.
 func (s *Syncer) Trigger() {
 	select {
 	case s.trigger <- struct{}{}:
@@ -321,19 +322,37 @@ func (s *Syncer) Trigger() {
 // Ready reports whether setup completed (used by the readiness probe).
 func (s *Syncer) Ready() bool { return s != nil && s.ready.Load() }
 
+// triggerGap is the minimum time between a pass and the next triggered one.
+// Immich sends a webhook for each tagged photo, so tagging many of them, as
+// the recommender does, would otherwise run passes back to back.
+const triggerGap = 10 * time.Second
+
 // Run performs sync passes until ctx is cancelled.
-func (s *Syncer) Run(ctx context.Context) error {
+func (s *Syncer) Run(ctx context.Context) error { return s.loop(ctx, s.Once) }
+
+func (s *Syncer) loop(ctx context.Context, pass func(context.Context) error) error {
 	t := time.NewTicker(s.cfg.Interval)
 	defer t.Stop()
 	for {
-		if err := s.Once(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		if err := pass(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Error("sync pass failed", "err", err)
 		}
+		gap := time.After(triggerGap)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
 		case <-s.trigger:
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-gap:
+			}
+			// The next pass also serves requests made during the wait.
+			select {
+			case <-s.trigger:
+			default:
+			}
 			s.log.Info("sync triggered by webhook")
 		}
 	}
