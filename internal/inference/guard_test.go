@@ -121,8 +121,7 @@ func TestPolicyClassifierClassify(t *testing.T) {
 	spec := guardSpec()
 	srv := fakeRouter(t, map[string]float64{"genitals?": 0.01, "sex?": 0.02, "plate?": 0.7}, spec.Model, nil, false)
 	defer srv.Close()
-	spec.Endpoint = srv.URL + "/v1"
-	pc, err := NewPolicyClassifier(spec, nil)
+	pc, err := NewPolicyClassifier(spec, PolicyClassifierOptions{BaseURL: srv.URL + "/v1", APIKey: "k"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,8 +142,7 @@ func TestPolicyClassifierErrors(t *testing.T) {
 	spec := guardSpec()
 	// Served-model mismatch never passes.
 	srv := fakeRouter(t, nil, "other-model", nil, false)
-	spec.Endpoint = srv.URL + "/v1"
-	pc, _ := NewPolicyClassifier(spec, nil)
+	pc, _ := NewPolicyClassifier(spec, PolicyClassifierOptions{BaseURL: srv.URL + "/v1", APIKey: "k"})
 	_, err := pc.Classify(context.Background(), testView(), media.Coverage{Views: 1, Complete: true})
 	var ce *CallError
 	if !errors.As(err, &ce) || ce.Code != "model_mismatch" || ce.Retryable {
@@ -156,8 +154,7 @@ func TestPolicyClassifierErrors(t *testing.T) {
 		var swaps atomic.Int32
 		swaps.Store(1)
 		srv := fakeRouter(t, nil, spec.Model, &swaps, noRA)
-		spec.Endpoint = srv.URL + "/v1"
-		pc, _ := NewPolicyClassifier(spec, nil)
+		pc, _ := NewPolicyClassifier(spec, PolicyClassifierOptions{BaseURL: srv.URL + "/v1", APIKey: "k"})
 		_, err := pc.Classify(context.Background(), testView(), media.Coverage{Views: 1, Complete: true})
 		want := 7 * time.Second
 		if noRA {
@@ -192,15 +189,19 @@ func TestWaitFor(t *testing.T) {
 // changed without updating the router) or a fail-closed denial is a
 // configuration error, never a swap to wait out forever.
 func TestLocalRouterMisconfigurationIsNotASwap(t *testing.T) {
-	for _, msg := range []string{"no rule matched and no defaultRoute configured", `fail-closed: backend "guard" not configured`} {
+	for _, msg := range []string{
+		"no rule matched and no defaultRoute configured",
+		`fail-closed: backend "guard" not configured`,
+		// The same answer relayed by LiteLLM.
+		"litellm.ServiceUnavailableError: ServiceUnavailableError: Hosted_vllmException - no rule matched and no defaultRoute configured\n\nLiteLLM: model group 'guard' failed with the error above. No fallback was attempted.",
+	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 503, "message": msg}})
 		}))
 		spec := guardSpec()
-		spec.Endpoint = srv.URL + "/v1"
-		pc, _ := NewPolicyClassifier(spec, nil)
+		pc, _ := NewPolicyClassifier(spec, PolicyClassifierOptions{BaseURL: srv.URL + "/v1", APIKey: "k"})
 		_, err := pc.Classify(context.Background(), testView(), media.Coverage{Views: 1, Complete: true})
 		srv.Close()
 		var ce *CallError
@@ -210,5 +211,52 @@ func TestLocalRouterMisconfigurationIsNotASwap(t *testing.T) {
 		if _, wait := WaitFor(err); wait {
 			t.Fatalf("%q: treated as a wait", msg)
 		}
+	}
+}
+
+// Every guard call goes to the configured gateway with its key, and forbids
+// the gateway from answering with a fallback model: photos reach only the
+// requested model.
+func TestPolicyClassifierUsesGatewayKeyWithoutFallbacks(t *testing.T) {
+	spec := guardSpec()
+	var auth, path string
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth, path = r.Header.Get("Authorization"), r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		http.Error(w, "no", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	pc, err := NewPolicyClassifier(spec, PolicyClassifierOptions{BaseURL: srv.URL + "/v1", APIKey: "sk-virtual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pc.Classify(context.Background(), testView(), media.Coverage{Views: 1, Complete: true})
+	var ce *CallError
+	if !errors.As(err, &ce) || ce.Code != "auth" || ce.Retryable {
+		t.Fatalf("rejected key: %v", err)
+	}
+	if auth != "Bearer sk-virtual" || path != "/v1/chat/completions" {
+		t.Errorf("auth %q, path %q", auth, path)
+	}
+	if body["disable_fallbacks"] != true {
+		t.Errorf("disable_fallbacks = %v", body["disable_fallbacks"])
+	}
+}
+
+// LiteLLM relays the router's Retry-After under its own header name.
+func TestSwapWaitReadsGatewayRelayedRetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("llm_provider-retry-after", "5")
+		http.Error(w, "model pool activation did not complete within the request budget; retry", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	pc, err := NewPolicyClassifier(guardSpec(), PolicyClassifierOptions{BaseURL: srv.URL, APIKey: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pc.Classify(context.Background(), testView(), media.Coverage{Views: 1, Complete: true})
+	if d, wait := WaitFor(err); !wait || d != 5*time.Second {
+		t.Fatalf("wait %v %v (%v), want 5s", d, wait, err)
 	}
 }

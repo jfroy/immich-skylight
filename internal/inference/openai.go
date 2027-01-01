@@ -68,8 +68,9 @@ type OpenAIOptions struct {
 	Transport http.RoundTripper
 	// MaxResponseBytes bounds the response body (default 1 MiB).
 	MaxResponseBytes int64
-	// Local selects a self-hosted vLLM endpoint behind a model-pool router:
-	// thinking is disabled, OpenAI-only fields are omitted, a 503 is a swap.
+	// Local selects a self-hosted vLLM model, reached through a gateway and a
+	// model-pool router: thinking is disabled, gateway fallbacks are forbidden,
+	// OpenAI-only fields are omitted, a 503 is a swap.
 	Local bool
 }
 
@@ -82,11 +83,19 @@ type OpenAI struct {
 	http *http.Client
 }
 
+func parseBaseURL(s string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimRight(s, "/"))
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, fmt.Errorf("inference: invalid base URL %q", s)
+	}
+	return u, nil
+}
+
 // NewOpenAI validates options. No network calls are made.
 func NewOpenAI(o OpenAIOptions) (*OpenAI, error) {
-	u, err := url.Parse(strings.TrimRight(o.BaseURL, "/"))
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return nil, fmt.Errorf("inference: invalid base URL %q", o.BaseURL)
+	u, err := parseBaseURL(o.BaseURL)
+	if err != nil {
+		return nil, err
 	}
 	if o.Model == "" || o.Revision == "" {
 		return nil, errors.New("inference: model and revision are required")
@@ -129,6 +138,9 @@ type chatRequest struct {
 	N              int           `json:"n"`
 	// ChatTemplateKwargs is a vLLM extension (e.g. disabling thinking).
 	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty"`
+	// DisableFallbacks is a LiteLLM extension: the gateway must not answer
+	// with another model, which could send a photo off the cluster.
+	DisableFallbacks bool `json:"disable_fallbacks,omitempty"`
 }
 
 type chatMessage struct {
@@ -173,6 +185,7 @@ func (c *OpenAI) Assess(ctx context.Context, views []media.View, maxOutputTokens
 	}
 	if c.o.Local {
 		req.ChatTemplateKwargs = map[string]any{"enable_thinking": false}
+		req.DisableFallbacks = true
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -271,9 +284,13 @@ func classifyHTTP(resp *http.Response, body []byte) *CallError {
 	return e
 }
 
+// retryAfter reads Retry-After, or the copy of the backend's header that
+// LiteLLM relays under its own name.
 func retryAfter(h http.Header, def time.Duration) time.Duration {
-	if s, err := strconv.Atoi(h.Get("Retry-After")); err == nil && s > 0 {
-		return min(time.Duration(s)*time.Second, time.Hour)
+	for _, name := range []string{"Retry-After", "llm_provider-retry-after"} {
+		if s, err := strconv.Atoi(h.Get(name)); err == nil && s > 0 {
+			return min(time.Duration(s)*time.Second, time.Hour)
+		}
 	}
 	return def
 }

@@ -174,8 +174,8 @@ func TestSelectorReaches(t *testing.T) {
 func local(t *testing.T) {
 	remote(t)
 	for k, v := range map[string]string{
-		"INFERENCE_PROVIDER": "vllm", "INFERENCE_BASE_URL": "http://skylight-router-proxy:8080/v1", "INFERENCE_ALLOW_INSECURE_HTTP": "true",
-		"INFERENCE_API_KEY": "", "INFERENCE_MODEL": "qwen3.5-9b-c2022362", "INFERENCE_MODEL_REVISION": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+		"INFERENCE_PROVIDER": "vllm", "INFERENCE_BASE_URL": "http://litellm.litellm.svc.cluster.local:4000/v1", "INFERENCE_ALLOW_INSECURE_HTTP": "true",
+		"INFERENCE_API_KEY": "sk", "INFERENCE_MODEL": "qwen3.5-9b-c2022362", "INFERENCE_MODEL_REVISION": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
 		"INFERENCE_ARCHITECTURE": "specialist-cascade", "INFERENCE_TIMEOUT": "420s",
 		"INFERENCE_ANALYSIS_WINDOW": "12:00-13:00Z,15:00-16:00Z",
 	} {
@@ -197,6 +197,7 @@ func TestInferenceLocal(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
+		{map[string]string{"INFERENCE_API_KEY": ""}, "INFERENCE_API_KEY is required"},
 		{map[string]string{"INFERENCE_TIMEOUT": "90s"}, "INFERENCE_TIMEOUT must be at least 6m0s"},
 		{map[string]string{"INFERENCE_ANALYSIS_WINDOW": "12-13"}, "INFERENCE_ANALYSIS_WINDOW"},
 		{map[string]string{"INFERENCE_BATCH_SIZE": "0"}, "INFERENCE_BATCH_SIZE"},

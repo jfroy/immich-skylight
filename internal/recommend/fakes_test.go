@@ -579,7 +579,7 @@ func (g *fakeGuard) Classify(_ context.Context, views []media.View, cov media.Co
 }
 
 const cascadeManifest = `{"version":"t2","architecture":"specialist-cascade","stages":[
- {"name":"guard","kind":"policy_classifier","role":"required","endpoint":"http://router:8080/v1","model":"shieldstral-003ec7e2",
+ {"name":"guard","kind":"policy_classifier","role":"required","model":"shieldstral-003ec7e2",
   "instruct":"Be strict.","tile_edge":1540,"max_views":16,"timeout":"360s","signals":[
    {"name":"exposed_genitals","query":"g?","hold":0.2,"reject":0.5},
    {"name":"sexual_activity","query":"s?","hold":0.2,"reject":0.5},

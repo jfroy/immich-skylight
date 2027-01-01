@@ -8,10 +8,11 @@
 #     --from-literal=WEBHOOK_SECRET=$(openssl rand -hex 24)
 #   kubectl create secret generic immich-skylight-control \
 #     --from-literal=CONTROL_READ_TOKEN=$(openssl rand -hex 32) --from-literal=CONTROL_WRITE_TOKEN=$(openssl rand -hex 32)
-#   kubectl create secret generic immich-skylight-inference --from-literal=INFERENCE_API_KEY=   # empty for the local vLLM router
+#   kubectl create secret generic immich-skylight-inference --from-literal=INFERENCE_API_KEY=...   # LiteLLM virtual key limited to the two models
 #
 # Local inference (Shieldstral guard + Qwen3.5-9B on vLLM) runs in
-# deploy/kubernetes/inference.yaml (LLMKube); apply it in the same namespace.
+# deploy/kubernetes/inference.yaml (LLMKube) behind a LiteLLM gateway; that file has the
+# gateway's model entries.
 #
 # Immich API key permissions: asset.read, asset.view, asset.download, person.read,
 # tag.read, tag.asset, and tag.create (only for RECOMMEND_TAG_MODE=create).
@@ -38,7 +39,7 @@ metadata:
 data:
   # Reviewed copy of schemas/inference-pipeline.specialist-cascade.json.
   inference-pipeline.json: |
-    {"version":"cascade-2026-09-local","architecture":"specialist-cascade","stages":[{"name":"guard","kind":"policy_classifier","role":"required","endpoint":"http://skylight-router-proxy:8080/v1","model":"shieldstral-003ec7e2","instruct":"Judge a household photo selected for a shared digital picture frame. Be strict: any doubt is yes.","signals":[{"name":"exposed_genitals","query":"Are exposed human genitals visible anywhere in the image, including small, partial or background regions?","hold":0.2,"reject":0.5},{"name":"sexual_activity","query":"Does the image depict sexual activity?","hold":0.2,"reject":0.5},{"name":"license_plate","query":"Is a vehicle license plate visible anywhere in the image, even small, distant or partially occluded?","hold":0.15,"reject":0.4}],"tile_edge":1540,"max_views":16,"timeout":"360s"},{"name":"vlm","kind":"vlm","role":"required"}]}
+    {"version":"cascade-2026-09-local","architecture":"specialist-cascade","stages":[{"name":"guard","kind":"policy_classifier","role":"required","model":"shieldstral-003ec7e2","instruct":"Judge a household photo selected for a shared digital picture frame. Be strict: any doubt is yes.","signals":[{"name":"exposed_genitals","query":"Are exposed human genitals visible anywhere in the image, including small, partial or background regions?","hold":0.2,"reject":0.5},{"name":"sexual_activity","query":"Does the image depict sexual activity?","hold":0.2,"reject":0.5},{"name":"license_plate","query":"Is a vehicle license plate visible anywhere in the image, even small, distant or partially occluded?","hold":0.15,"reject":0.4}],"tile_edge":1540,"max_views":16,"timeout":"360s"},{"name":"vlm","kind":"vlm","role":"required"}]}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -91,8 +92,8 @@ spec:
             # Inference (leave INFERENCE_PROVIDER unset to run discovery/reflection only).
             - { name: INFERENCE_PROVIDER, value: vllm }
             - { name: INFERENCE_ARCHITECTURE, value: specialist-cascade }
-            - { name: INFERENCE_BASE_URL, value: "http://skylight-router-proxy:8080/v1" }
-            - { name: INFERENCE_ALLOW_INSECURE_HTTP, value: "true" } # in-cluster; NetworkPolicy is the boundary
+            - { name: INFERENCE_BASE_URL, value: "http://litellm.litellm.svc.cluster.local:4000/v1" }
+            - { name: INFERENCE_ALLOW_INSECURE_HTTP, value: "true" } # in-cluster gateway
             - { name: INFERENCE_MODEL, value: qwen3.5-9b-c2022362 }
             - { name: INFERENCE_MODEL_REVISION, value: c202236235762e1c871ad0ccb60c8ee5ba337b9a }
             - { name: INFERENCE_TIMEOUT, value: 420s }

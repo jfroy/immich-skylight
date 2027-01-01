@@ -6,16 +6,36 @@
 # The two models share one GPU slot through a ModelPool: at most one is loaded at a
 # time, and the ModelRouter holds a request for the other model open while it swaps
 # (503 + Retry-After past swapBudget). The daemon analyzes photos in batch phases
-# (all guard calls, then all VLM calls), so a batch costs two swaps.
+# (all guard calls, then all VLM calls), so a batch costs two swaps. Five minutes
+# after the last request the pool scales to zero and frees the GPU.
+#
+# Requires LLMKube 0.11 or later (swapPolicy: reclaim-down). The ModelPool owns the
+# members' replicas: do not set them here, or every apply would load a model.
 #
 # The GPU is shared with other workloads through DRA (ResourceClaimTemplate
 # any-nvidia-gpu); nothing here requests nvidia.com/gpu. Pair this with
 # INFERENCE_ANALYSIS_WINDOW so batches start in quiet hours.
 #
-# Scale-to-zero when idle needs the LLMKube ModelPool "reclaim without default"
-# change (reclaim-to-zero). Until it is available this pool uses swapPolicy: sticky:
-# after a sweep, scale the resident member down by hand, for example
-#   kubectl scale inferenceservice/skylight-vlm --replicas=0
+# The daemon reaches the models through a LiteLLM gateway, never directly. Declare one
+# deployment per model there, with the same names, and give the daemon a virtual key
+# limited to these two models:
+#
+#   model_list:
+#     - model_name: shieldstral-003ec7e2
+#       litellm_params: &local
+#         model: hosted_vllm/shieldstral-003ec7e2
+#         api_base: http://skylight-router-proxy.default.svc.cluster.local:8080/v1
+#         max_retries: 0   # the daemon owns retries: a gateway retry holds the
+#         num_retries: 0   # request for another swapBudget
+#         no-log: true     # keep prompts and photo assessments out of log callbacks
+#       model_info: { mode: chat, disable_background_health_check: true }
+#     - model_name: qwen3.5-9b-c2022362
+#       litellm_params: { <<: *local, model: hosted_vllm/qwen3.5-9b-c2022362 }
+#       model_info: { mode: chat, disable_background_health_check: true }
+#
+# Health checks are off because each one would load a model. Do not configure
+# fallbacks for these models (the daemon also refuses them on every request). Leave
+# LiteLLM's request_timeout above INFERENCE_TIMEOUT.
 #
 # Weights are pinned with vLLM's --revision/--tokenizer-revision (the served model
 # name carries the same commit, so a different revision cannot answer under the
@@ -44,6 +64,9 @@ spec:
   hardware:
     accelerator: cuda
     gpu:
+      enabled: true
+      vendor: nvidia
+      count: 1
       resourceClaims:
         - name: gpu
           resourceClaimTemplateName: any-nvidia-gpu
@@ -58,6 +81,9 @@ spec:
   hardware:
     accelerator: cuda
     gpu:
+      enabled: true
+      vendor: nvidia
+      count: 1
       resourceClaims:
         - name: gpu
           resourceClaimTemplateName: any-nvidia-gpu
@@ -71,7 +97,7 @@ spec:
   runtime: vllm
   image: vllm/vllm-openai:v0.30.0@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90
   skipModelInit: true # vLLM downloads the pinned revision itself
-  replicas: 0 # the ModelPool/router activates it on demand
+  priority: batch # never preempts other workloads
   nodeSelector:
     nvidia.com/gpu.product: NVIDIA-RTX-4000-Ada-Generation
   podLabels:
@@ -112,7 +138,7 @@ spec:
   runtime: vllm
   image: vllm/vllm-openai:v0.30.0@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90
   skipModelInit: true
-  replicas: 0
+  priority: batch # never preempts other workloads
   nodeSelector:
     nvidia.com/gpu.product: NVIDIA-RTX-4000-Ada-Generation
   podLabels:
@@ -153,9 +179,8 @@ spec:
   nodeSelector:
     nvidia.com/gpu.product: NVIDIA-RTX-4000-Ada-Generation
   gpu: 1
-  # Switch to "reclaim" with reclaimAfter: 5m (and no default) once LLMKube supports
-  # reclaiming to zero, so the GPU is released after each batch.
-  swapPolicy: sticky
+  swapPolicy: reclaim-down # scale to zero when idle
+  reclaimAfter: 5m
   swapBudget: 300s
   members:
     - inferenceServiceRef:
@@ -192,8 +217,10 @@ spec:
         backends: [vlm]
 ---
 # The router has no inbound authentication for local backends, and vLLM's --api-key
-# cannot be used behind it: network policy is the boundary. Only the recommender may
-# reach the router.
+# cannot be used behind it: network policy is the boundary. Only the LiteLLM gateway,
+# which authenticates callers, may reach the router. Adjust the namespace and label to
+# your gateway. NetworkPolicies only add permissions: if another policy already admits
+# the whole cluster, use your CNI's deny rules instead.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -205,9 +232,12 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        - podSelector:
+        - namespaceSelector:
             matchLabels:
-              app.kubernetes.io/name: immich-skylight
+              kubernetes.io/metadata.name: litellm
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: litellm
       ports:
         - port: 8080
 ---

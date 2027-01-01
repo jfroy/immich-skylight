@@ -518,10 +518,11 @@ The implemented `specialist-cascade` profile runs entirely on the cluster. A
 [Shieldstral-1.0-3B](https://huggingface.co/mistralai/Shieldstral-1.0-3B) policy
 classifier (the "guard") is the required local screen, and
 [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) is the VLM. Both run on stock vLLM
-managed by [LLMKube](https://github.com/defilantech/llmkube) custom resources. No photo
-leaves the cluster by default, and the repository has no Python or custom inference
+managed by [LLMKube](https://github.com/defilantech/llmkube) custom resources, and the
+daemon reaches both through the cluster's LiteLLM gateway. No photo leaves the cluster
+by default, and the repository has no Python or custom inference
 server code. A cloud VLM is still reachable through the generic `openai-compatible`
-provider (for example behind an inference gateway), but only by explicit configuration.
+provider, but only by explicit configuration.
 
 #### The shared GPU
 
@@ -558,6 +559,9 @@ LLMKube (`inference.llmkube.dev/v1alpha1`) provides residency instead:
 - **`ModelPool`:** members share one GPU slot, and at most one is Ready. The controller
   idle-probes the incumbent (vLLM Prometheus gauges), scales it to zero, and waits for
   its Pods to be gone, so the DRA allocation is released, before loading the next one.
+  `swapPolicy: reclaim-down` (LLMKube 0.11 or later) also scales the last member to zero
+  once it has been idle for `reclaimAfter`. The pool owns the members' `replicas`; the
+  manifests must not set them, or every apply would load a model.
 - **`ModelRouter`:** the activator. Its Service, `skylight-router-proxy:8080`, routes
   on the request's `model` field. A request for a stopped member is held open while the
   pool swaps (`swapBudget`, 300 s); an overrun returns 503 with `Retry-After`. A 503
@@ -565,17 +569,60 @@ LLMKube (`inference.llmkube.dev/v1alpha1`) provides residency instead:
 - **DRA passthrough:** `Model.spec.hardware.gpu.resourceClaims`. Nothing requests
   `nvidia.com/gpu`.
 
-Two LLMKube gaps, and how the design handles them:
+The router has no inbound authentication. It supports JWT only through agentgateway, and
+it strips `Authorization` toward local backends, so vLLM `--api-key` cannot be used behind
+it. LiteLLM authenticates callers, and network policy admits only LiteLLM to the router
+(see Security below).
 
-1. **No idle scale-to-zero.** `sticky` keeps the last member resident, and `reclaim`
-   only returns to `default`. The fix is upstream: `swapPolicy: reclaim` with an empty
-   `default` scales the resident member to zero after `reclaimAfter`. The patch is
-   drafted with tests against LLMKube `d316268`; the owner submits it. Until it lands,
-   the manifests use `sticky`, and operators scale the loaded model down by hand after
-   a sweep (`kubectl scale inferenceservice/skylight-vlm --replicas=0`).
-2. **No inbound auth on the router.** It supports JWT only through agentgateway, and it
-   strips `Authorization` toward local backends, so vLLM `--api-key` cannot be used
-   behind it. Accepted: NetworkPolicy is the boundary (see Security below).
+#### Inference gateway
+
+All inference goes through LiteLLM: daemon → LiteLLM → `skylight-router-proxy` → vLLM.
+The daemon has one endpoint and one key, `INFERENCE_BASE_URL` and `INFERENCE_API_KEY`;
+pipeline stages name a model and cannot name an endpoint, so no stage can bypass the
+gateway. Limits and accounting belong to the gateway.
+
+LiteLLM declares one deployment per model, named exactly like the served model, with the
+provider `hosted_vllm`, which passes `logprobs`, `response_format` and
+`chat_template_kwargs` through. Some LiteLLM defaults do not suit a pool that loads
+models on demand, or family photos:
+
+| LiteLLM behavior | Setting | Why |
+|---|---|---|
+| Retries a 503 twice | `max_retries: 0`, `num_retries: 0` | The router has already held the request for `swapBudget`. The daemon owns waits and retries. |
+| Falls back to another model when configured | no fallbacks, and the daemon sends `disable_fallbacks: true` | A fallback could send a photo to a cloud model. The request flag holds even if someone adds a default fallback later. |
+| Sends prompts and responses to log callbacks (image data is truncated) | `no-log: true` | Assessments describe family photos. The cost is that LiteLLM records no metrics or spend rows for successful local calls; the router and vLLM export their own metrics. |
+| Health checks call the model | `disable_background_health_check: true` | Each check would load a model. |
+| Ends requests at `request_timeout` | above `INFERENCE_TIMEOUT` | The router holds requests while it loads a model. |
+| Renames the backend's `Retry-After` to `llm_provider-retry-after` | none | The daemon reads both. |
+| Puts a model with several deployments in cooldown after failures, answering 429 | one deployment per model | The daemon would wait out a 429, but a swap is not a failure. |
+
+LiteLLM answers with the name the caller asked for, so the daemon's served-model check
+cannot see which weights answered. The binding is the LiteLLM entry, whose name, backend
+model and vLLM `--served-model-name` carry the same commit; vLLM and the router reject
+any other name.
+
+These behaviors were checked with the Go clients against LiteLLM 1.117.0-rc.1 and a fake
+router, including that a configured fallback is not used.
+
+#### Engine updates
+
+Model weights are pinned by commit. The vLLM, LLMKube and LiteLLM versions are not held
+back: security updates install as they are released. Therefore nothing may depend on one
+engine version:
+
+- A new engine can shift logprobs slightly (kernels, FP8 quantization, image
+  preprocessing). Gate 2 sets each `hold` threshold with a margin below the lowest-scoring
+  labeled positive, not at the observed boundary.
+- After a vLLM update that changes more than a patch release, run the labeled evaluation
+  again (an `evaluation` analysis job, which ignores cached scores and records no
+  decisions) and compare its report with the gate 2 report. This is a
+  check after the fact; it does not delay the update. If misses appear, pause analysis or
+  return to `review` publication until the thresholds are adjusted.
+- Cached evidence stays valid, because the weights, prompts and preprocessing that produced
+  it are unchanged.
+- An engine that fails to start, or stops returning logprobs, defers photos or holds them
+  and reports degraded inference. It never approves a photo. The VLM's own safety check
+  still runs on every photo that passes the guard.
 
 #### Models
 
@@ -604,7 +651,6 @@ The manifest holds the prompt text, so it is versioned and hashed with the stage
 
 ```json
 {"name": "guard", "kind": "policy_classifier", "role": "required",
- "endpoint": "http://skylight-router-proxy:8080/v1",
  "model": "shieldstral-003ec7e2",
  "tile_edge": 1540, "max_views": 16, "timeout": "360s",
  "instruct": "Judge a household photo selected for a shared digital picture frame. Be strict: any doubt is yes.",
@@ -644,8 +690,8 @@ score is P(yes) = yes / (yes + no).
 - A signal's score is its maximum over views. At or above `reject` it rejects; at or
   above `hold` it holds. A lower score passes only this stage's scoped check, and only
   when every view succeeded and coverage is complete.
-- A 503 from the local router is a swap: `CallError{Code: "swapping", Retryable,
-  RetryAfter}`, 30 s when `Retry-After` is absent. A 429 from a gateway is
+- A 503 is a swap, relayed by the gateway from the router: `CallError{Code: "swapping",
+  Retryable, RetryAfter}`, 30 s when no retry header is present. A 429 from the gateway is
   `rate_limited`. Both are waits handled by the batch runner, never failures, and they
   do not trip the circuit breaker. A router 503 that names a misconfiguration ("no rule
   matched", "fail-closed") is a `config` error instead.
@@ -665,9 +711,9 @@ The VLM's own safety cross-check still runs on the photos that survive the guard
 ```dotenv
 INFERENCE_PROVIDER=vllm
 INFERENCE_ARCHITECTURE=specialist-cascade
-INFERENCE_BASE_URL=http://skylight-router-proxy:8080/v1
+INFERENCE_BASE_URL=http://litellm.litellm.svc.cluster.local:4000/v1
 INFERENCE_ALLOW_INSECURE_HTTP=true
-INFERENCE_API_KEY=                      # empty allowed only for provider=vllm
+INFERENCE_API_KEY=...                   # LiteLLM virtual key limited to the two models
 INFERENCE_MODEL=qwen3.5-9b-c2022362
 INFERENCE_MODEL_REVISION=c202236235762e1c871ad0ccb60c8ee5ba337b9a
 INFERENCE_TIMEOUT=420s                  # must exceed the router swapBudget plus generation
@@ -675,11 +721,13 @@ INFERENCE_VLM_MAX_EDGE=1536
 ```
 
 - `vllm` is the OpenAI-compatible adapter plus
-  `chat_template_kwargs: {"enable_thinking": false}`. It does not send the OpenAI-only
-  `detail` field, and it keeps `response_format: json_schema`, which vLLM enforces with
+  `chat_template_kwargs: {"enable_thinking": false}` and `disable_fallbacks: true`. It
+  does not send the OpenAI-only `detail` field, and it keeps `response_format: json_schema`, which vLLM enforces with
   xgrammar. Strict local schema-v2 validation is unchanged.
 - Provider `vllm` requires `INFERENCE_TIMEOUT` ≥ 6m.
-- The guard uses the same router endpoint, transport and wait handling. The inference
+- An API key is required for every provider.
+- The guard uses the same gateway URL, key, transport and wait handling, and also sends
+  `disable_fallbacks: true`. The inference
   transport has no response-header timeout, because the router holds requests while it
   loads a model; `INFERENCE_TIMEOUT` and the stage timeouts bound each call instead.
 
@@ -745,8 +793,8 @@ one job at a time in each, so a long analysis does not hold up a plan.
 **Throughput.** About 5 s per photo at concurrency 4, so about 1,400 photos per two
 window-hours. An initial backlog of about 10k photos takes about a week.
 
-**After a batch** the daemon does nothing: with the upstream patch, the `ModelPool`
-scales the resident member to zero after `reclaimAfter` (5 min).
+**After a batch** the daemon does nothing: the `ModelPool` scales the resident member to
+zero after `reclaimAfter` (5 min).
 
 **Metrics:** `immich_skylight_recommend_batch_items_total`, `batch_phase_seconds` (a
 GPU-time proxy), `batch_swap_wait_seconds_total` and `batch_deferred_total`, labeled by
@@ -763,36 +811,40 @@ With a cloud VLM there are no swaps, and phases are only an ordering.
 - **Two `Model`s**, `shieldstral-3b` and `qwen35-9b`: `format: safetensors`,
   `accelerator: cuda`, and a resource claim from `any-nvidia-gpu`.
 - **Two `InferenceService`s**, `skylight-guard` and `skylight-vlm`: `runtime: vllm`,
-  image `vllm/vllm-openai:v0.30.0` pinned by digest, `replicas: 0` at rest, the GPU
-  node selector, `skipModelInit: true` (vLLM downloads the pinned revision itself),
-  `HF_HOME` on the cache PVC, and the pod label `immich-skylight/role: vllm`.
+  image `vllm/vllm-openai:v0.30.0` pinned by digest, no `replicas` (the pool owns them),
+  `priority: batch` (never preempts other workloads), the GPU node selector,
+  `skipModelInit: true` (vLLM downloads the pinned revision itself), `HF_HOME` on the
+  cache PVC, and the pod label `immich-skylight/role: vllm`.
   - Guard: FP8, `max-model-len 8192`, 1 GiB KV cache, `--enforce-eager`, one image per prompt.
   - VLM: FP8 weights and KV cache, `max-model-len 16384`, 2 GiB KV cache,
     `--enforce-eager`, up to six images per prompt.
-- **`ModelPool` `skylight-gpu`:** both members, `swapBudget: 300s`, `swapPolicy: sticky`
-  until reclaim-to-zero lands (then `reclaim`, no `default`, `reclaimAfter: 5m`).
+- **`ModelPool` `skylight-gpu`:** both members, `swapBudget: 300s`,
+  `swapPolicy: reclaim-down`, `reclaimAfter: 5m`.
 - **`ModelRouter` `skylight`:** one rule per served model name; unknown models match no
   rule and are rejected. LLMKube pins its proxy to one replica for pool activation.
 
 `deploy/kubernetes/recommender.yaml` configures the daemon for the `vllm` provider and
-mounts the cascade manifest from a ConfigMap. Compose runs sync only; the recommender
-is Kubernetes-only.
+mounts the cascade manifest from a ConfigMap. The LiteLLM proxy is not part of these
+manifests; the header of `inference.yaml` has its model entries. Compose runs sync only;
+the recommender is Kubernetes-only.
 
 #### Security
 
-- **NetworkPolicies.** Router ingress only from the recommender pods. vLLM pod ingress
+- **Gateway key.** A LiteLLM virtual key limited to the two models. No other key should
+  list them.
+- **NetworkPolicies.** Router ingress only from the LiteLLM pods. vLLM pod ingress
   only from the router, the LLMKube controller (idle probes) and the metrics scrapers,
   on port 8000. vLLM egress only to DNS and HTTPS (the first Hugging Face download); a
-  plain NetworkPolicy cannot restrict HTTPS to one host.
+  plain NetworkPolicy cannot restrict HTTPS to one host. Allow rules have no effect where
+  another policy already admits the whole cluster; such clusters need deny rules.
 - No dev-mode endpoints: vLLM runs without `VLLM_SERVER_DEV_MODE`.
 - Images pinned by digest; weights pinned by commit and served-name suffix. No Hugging
   Face token is needed (both repositories are ungated).
-- Photos stay in the cluster. The cloud path needs explicit configuration.
+- Photos stay in the cluster. The cloud path needs explicit configuration, and gateway
+  fallbacks are refused on every local request.
 
 #### Not in scope
 
-- An inbound-auth proxy in front of the router (revisit if NetworkPolicy is judged
-  insufficient).
 - Bounding-box detectors (a Triton and ONNX YOLO option was rejected).
 - Pre-batch VRAM checks against VictoriaMetrics.
 
@@ -1159,9 +1211,8 @@ image bytes, views per asset, response bytes/tokens, timeouts, retries, queued j
 and concurrent calls. Retry 429/5xx/network failures with jitter and `Retry-After`;
 do not endlessly retry auth/model configuration errors. Open a circuit breaker on
 sustained provider failure and retain pending work. Rate limits belong to the
-inference endpoint or a gateway in front of it (for example LiteLLM), not the daemon;
-the daemon waits out their throttling (`429` + `Retry-After`) without counting it as a
-failed attempt.
+inference endpoint or the LiteLLM gateway, not the daemon; the daemon waits out their
+throttling (`429` + `Retry-After`) without counting it as a failed attempt.
 
 ## 8. Implementation and validation plan
 
@@ -1252,7 +1303,10 @@ Required tests:
   without using an attempt and keep finished decisions; `force` is scoped to the batch;
   background batches yield to analysis jobs.
 - Analysis windows: several ranges, midnight crossing, exact boundaries, unset. Config
-  for provider `vllm`: empty key allowed, timeout floor.
+  for provider `vllm`: key required, timeout floor.
+- Gateway: both clients send the key and `disable_fallbacks`; a stage endpoint in the
+  manifest is rejected; router refusals and `Retry-After` are recognized as LiteLLM relays
+  them.
 - LLMKube manifests validate with kubeconform against the LLMKube CRD schemas.
 
 Run `make lint test` (including race tests) for code phases. Before publication, use a

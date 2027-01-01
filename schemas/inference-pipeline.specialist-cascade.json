@@ -6,7 +6,6 @@
       "name": "guard",
       "kind": "policy_classifier",
       "role": "required",
-      "endpoint": "http://skylight-router-proxy:8080/v1",
       "model": "shieldstral-003ec7e2",
       "instruct": "Judge a household photo selected for a shared digital picture frame. Be strict: any doubt is yes.",
       "signals": [

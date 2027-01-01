@@ -54,7 +54,9 @@ func newRecommender(cfg *config.Config, st *state.State, log *slog.Logger, regis
 		}
 		o.VLM = vlm
 		for _, spec := range o.Manifest.Classifiers() {
-			g, err := inference.NewPolicyClassifier(spec, inferenceTransport(rec, "guard"))
+			g, err := inference.NewPolicyClassifier(spec, inference.PolicyClassifierOptions{
+				BaseURL: rc.Inference.BaseURL, APIKey: rc.Inference.APIKey, Transport: inferenceTransport(rec, "guard"),
+			})
 			if err != nil {
 				return nil, err
 			}
