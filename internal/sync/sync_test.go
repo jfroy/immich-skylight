@@ -38,7 +38,7 @@ type fakeImmich struct {
 	deletedTags []string
 	downloads   int
 	images      map[string][]byte // real thumbnails by asset id (managed tests)
-	version     string            // server version (default 3.2.2)
+	version     string            // server version (default 4.0.1)
 	filters     []map[string]any  // search filters received, in order
 }
 
@@ -47,7 +47,7 @@ var extByMime = map[string]string{"image/jpeg": ".jpg", "image/heic": ".heic", "
 func asset(id, mime, typ string) map[string]any {
 	return map[string]any{
 		"id": id, "type": typ, "originalMimeType": mime, "originalFileName": id + extByMime[mime],
-		"checksum": "sum-" + id, "isFavorite": true, "fileCreatedAt": time.Now(),
+		"checksum": "sum-" + id, "isFavorite": true, "visibility": "timeline", "fileCreatedAt": time.Now(),
 		"exifInfo": map[string]any{"description": "caption " + id},
 	}
 }
@@ -128,7 +128,7 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 	})
 	mux.HandleFunc("/api/server/version", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
-		v := cmp.Or(f.version, "3.2.2")
+		v := cmp.Or(f.version, "4.0.1")
 		f.mu.Unlock()
 		var n [3]int
 		_, _ = fmt.Sscanf(v, "%d.%d.%d", &n[0], &n[1], &n[2])
@@ -137,7 +137,7 @@ func (f *fakeImmich) handler(t *testing.T) http.Handler {
 	mux.HandleFunc("/api/search/metadata", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		// Like Immich >= 3.2: the structured filter and the deprecated flat
+		// Like Immich: the structured filter and the deprecated flat
 		// fields cannot be mixed, and this fake only speaks the former.
 		for _, flat := range []string{"page", "tagIds", "isFavorite", "withDeleted", "personIds"} {
 			if _, ok := body[flat]; ok {
@@ -532,7 +532,7 @@ func TestTagsMatchAny(t *testing.T) {
 }
 
 func TestUnsupportedImmichChangesNothing(t *testing.T) {
-	// A server older than 3.2 might ignore the structured filter and return
+	// An unsupported server might read the structured filter differently and return
 	// the whole library; sync must not upload or delete anything against it.
 	fi, fs, cfg, st := setup(t, func(c *config.Config) { c.RemoveUnselected = true })
 	fi.favorites = []map[string]any{asset("a", "image/jpeg", "IMAGE")}
@@ -546,7 +546,7 @@ func TestUnsupportedImmichChangesNothing(t *testing.T) {
 	}
 
 	fi.mu.Lock()
-	fi.version = "3.1.0"
+	fi.version = "3.4.3"
 	fi.favorites = []map[string]any{asset("x", "image/jpeg", "IMAGE"), asset("y", "image/jpeg", "IMAGE")}
 	fi.mu.Unlock()
 	s2, err := newSyncer(t, cfg, st) // fresh client: no cached version
@@ -556,10 +556,10 @@ func TestUnsupportedImmichChangesNothing(t *testing.T) {
 	searches := len(fi.filters)
 	err = s2.Once(ctx)
 	if !errors.Is(err, immich.ErrUnsupportedServer) {
-		t.Errorf("Once on 3.1.0: %v", err)
+		t.Errorf("Once on 3.4.3: %v", err)
 	}
 	if len(fs.uploads) != 1 || len(fs.deleted) != 0 || len(fi.filters) != searches {
-		t.Errorf("changes against 3.1.0: uploads=%v deleted=%v searches=%d", fs.uploads, fs.deleted, len(fi.filters)-searches)
+		t.Errorf("changes against 3.4.3: uploads=%v deleted=%v searches=%d", fs.uploads, fs.deleted, len(fi.filters)-searches)
 	}
 	if n, _ := st.Count(ctx); n != 1 {
 		t.Errorf("tracked = %d, want 1", n)

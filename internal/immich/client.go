@@ -102,9 +102,9 @@ type Client struct {
 	ua         string
 	maxRetries int
 	maxBytes   int64
-	// searchOK is set once the server is known to support the structured
-	// search filter. An unsupported server is re-checked on the next search,
-	// so upgrading Immich recovers without a restart.
+	// searchOK is set once the server is known to be at least
+	// MinServerVersion. An unsupported server is re-checked on the next
+	// search, so upgrading Immich recovers without a restart.
 	searchOK *atomic.Bool
 }
 
@@ -150,7 +150,6 @@ type Asset struct {
 	Thumbhash        *string `json:"thumbhash"`
 	IsFavorite       bool    `json:"isFavorite"`
 	IsTrashed        bool    `json:"isTrashed"`
-	IsArchived       bool    `json:"isArchived"`
 	IsOffline        bool    `json:"isOffline"`
 	// Visibility is timeline, archive, hidden or locked.
 	Visibility       string    `json:"visibility"`
@@ -284,8 +283,7 @@ func (c *Client) UpsertTags(ctx context.Context, paths []string) ([]Tag, error) 
 	return out, nil
 }
 
-// RenameTag changes a tag's leaf name; its parent cannot change. PATCH works
-// on every supported server; Immich has deprecated PUT for removal in v5.
+// RenameTag changes a tag's leaf name; its parent cannot change.
 func (c *Client) RenameTag(ctx context.Context, id, name string) error {
 	if strings.Contains(name, "/") {
 		return fmt.Errorf("immich: tag name %q must not contain '/'", name)
@@ -335,17 +333,17 @@ type Query struct {
 	Size int
 }
 
-// MinServerVersion is the oldest Immich server the client searches: 3.2
-// introduced the structured search filter, and an older server could ignore
-// it and return the whole library.
-var MinServerVersion = ServerVersion{Major: 3, Minor: 2}
+// MinServerVersion is the oldest Immich server the client searches. The
+// client is written against the v4 API only. Refusing older servers matters
+// most for search: one that ignored the filter would return the whole
+// library.
+var MinServerVersion = ServerVersion{Major: 4}
 
-// body is the MetadataSearchDto for q, in the structured (Immich >= 3.2)
-// shape. The deprecated flat fields are never sent: the server rejects
-// requests that mix the two.
+// body is the MetadataSearchDto for q. Conditions go in the structured
+// filter; Immich has deprecated the flat fields and rejects requests that
+// mix the two.
 func (q Query) body(cursor string) map[string]any {
-	// Unlike the flat fields, the structured filter includes trashed assets
-	// unless asked not to.
+	// The filter includes trashed assets unless asked not to.
 	filter := map[string]any{"trashedAt": map[string]any{"eq": nil}}
 	if q.IsFavorite {
 		filter["isFavorite"] = map[string]any{"eq": true}
@@ -392,8 +390,8 @@ type Page struct {
 	Next string
 }
 
-// checkSearch fails with ErrUnsupportedServer unless the server supports
-// the structured search filter. A supported version is cached.
+// checkSearch fails with ErrUnsupportedServer on a server older than
+// MinServerVersion. A supported version is cached.
 func (c *Client) checkSearch(ctx context.Context) error {
 	if c.searchOK.Load() {
 		return nil

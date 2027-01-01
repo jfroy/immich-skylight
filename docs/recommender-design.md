@@ -126,16 +126,17 @@ one configured person and verify the full required set locally. This keeps scan
 checkpoints per person and never relies on server-side Boolean semantics for the
 eligibility rule.
 
-The minimum server is **Immich 3.2**. Its metadata search takes a structured `filter`
-(`personIds`/`tagIds` as `{any|all|none}`, `updatedAt: {gte, lte}`, `trashedAt`, and so
-on) and an opaque `cursor`, and it deprecates the flat fields (`personIds`, `tagIds`,
-`updatedAfter`, `page`, `withDeleted`); the two shapes cannot be mixed. The Immich
-client alone builds these requests, sending only the structured shape: people and tags
-as `any`, update bounds inclusive, and `trashedAt: {eq: null}` because the structured
-filter otherwise includes trashed assets. The client reads `GET /api/server/version`
+The minimum server is **Immich 4.0**; compatibility with v3 is not a goal, and the
+client uses no operation or field that v4 marks as deprecated. Metadata search takes a
+structured `filter` (`personIds`/`tagIds` as `{any|all|none}`, `updatedAt: {gte, lte}`,
+`trashedAt`, and so on) and an opaque `cursor`. The deprecated flat fields (`personIds`,
+`tagIds`, `updatedAfter`, `page`, `withDeleted`) cannot be mixed with it and are never
+sent. The Immich client alone builds these requests: people and tags as `any`, update
+bounds inclusive, and `trashedAt: {eq: null}` because the filter otherwise includes
+trashed assets. The client reads `GET /api/server/version`
 before its first search and refuses to search an older server
-(`ErrUnsupportedServer`): an older server could ignore the filter and return the whole
-library, which sync would then upload. A supported version is cached; an unsupported
+(`ErrUnsupportedServer`): one that ignored the filter would return the whole library,
+which sync would then upload. A supported version is cached; an unsupported
 one is re-checked on the next search, so upgrading Immich recovers without a restart.
 The recommender reports an older server as degraded `immich` status. Add `person.read` to the documented least-privilege key
 requirements; asset search/detail use `asset.read`, preview reads use `asset.view`.

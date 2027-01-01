@@ -207,7 +207,7 @@ func searchServer(version string, versionCalls *atomic.Int32, h http.HandlerFunc
 
 func TestSearchRequestBody(t *testing.T) {
 	var body map[string]any
-	c, _ := newTestClient(t, searchServer("3.2.2", nil, func(w http.ResponseWriter, r *http.Request) {
+	c, _ := newTestClient(t, searchServer("4.0.1", nil, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": []any{}, "nextCursor": nil}})
 	}))
@@ -256,7 +256,7 @@ func mustJSON(t *testing.T, v any) string {
 
 func TestAssetsCursorPagination(t *testing.T) {
 	var bodies []map[string]any
-	c, _ := newTestClient(t, searchServer("3.2.0", nil, func(w http.ResponseWriter, r *http.Request) {
+	c, _ := newTestClient(t, searchServer("4.0.1", nil, func(w http.ResponseWriter, r *http.Request) {
 		var b map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		bodies = append(bodies, b)
@@ -289,20 +289,20 @@ func TestAssetsCursorPagination(t *testing.T) {
 
 func TestSearchRejectsOldServer(t *testing.T) {
 	var searches atomic.Int32
-	c, _ := newTestClient(t, searchServer("3.1.4", nil, func(w http.ResponseWriter, r *http.Request) {
+	c, _ := newTestClient(t, searchServer("3.4.3", nil, func(w http.ResponseWriter, r *http.Request) {
 		searches.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": []map[string]any{{"id": "x", "type": "IMAGE"}}}})
 	}))
 	_, err := c.SearchPage(context.Background(), Query{}, "")
-	if !errors.Is(err, ErrUnsupportedServer) || !strings.Contains(err.Error(), "3.1.4") {
-		t.Errorf("SearchPage on 3.1.4: %v", err)
+	if !errors.Is(err, ErrUnsupportedServer) || !strings.Contains(err.Error(), "3.4.3") {
+		t.Errorf("SearchPage on 3.4.3: %v", err)
 	}
 	got, err := Collect(c.Assets(context.Background(), Query{TagIDs: []string{"t"}}))
 	if !errors.Is(err, ErrUnsupportedServer) || len(got) != 0 {
-		t.Errorf("Assets on 3.1.4: %v %v", got, err)
+		t.Errorf("Assets on 3.4.3: %v %v", got, err)
 	}
 	if _, err := c.TagMembers(context.Background(), "t"); !errors.Is(err, ErrUnsupportedServer) {
-		t.Errorf("TagMembers on 3.1.4: %v", err)
+		t.Errorf("TagMembers on 3.4.3: %v", err)
 	}
 	if n := searches.Load(); n != 0 {
 		t.Errorf("%d searches sent to an unsupported server", n)
@@ -328,16 +328,16 @@ func TestSearchRechecksUnsupportedServer(t *testing.T) {
 	// An old server is not cached as final: upgrading Immich recovers
 	// without restarting the daemon.
 	var version atomic.Value
-	version.Store("3.1.0")
+	version.Store("3.4.3")
 	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		searchServer(version.Load().(string), nil, func(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"assets": map[string]any{"items": []any{}}})
 		}).ServeHTTP(w, r)
 	}))
 	if _, err := c.SearchPage(context.Background(), Query{}, ""); !errors.Is(err, ErrUnsupportedServer) {
-		t.Fatalf("3.1.0: %v", err)
+		t.Fatalf("3.4.3: %v", err)
 	}
-	version.Store("3.2.0")
+	version.Store("4.0.0")
 	if _, err := c.SearchPage(context.Background(), Query{}, ""); err != nil {
 		t.Errorf("after upgrade: %v", err)
 	}
@@ -345,7 +345,7 @@ func TestSearchRechecksUnsupportedServer(t *testing.T) {
 
 func TestAssetsEarlyBreakAndError(t *testing.T) {
 	var calls atomic.Int32
-	c, _ := newTestClient(t, searchServer("3.2.0", nil, func(w http.ResponseWriter, r *http.Request) {
+	c, _ := newTestClient(t, searchServer("4.0.1", nil, func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) > 1 {
 			http.Error(w, `{"message":"kaboom"}`, 400)
 			return

@@ -23,7 +23,7 @@ var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[
 // into itself, and periodic discovery covers every other change.
 var (
 	arrivalTriggers = map[string]bool{"AssetCreate": true, "AssetMetadataExtraction": true}
-	ignoredTriggers = map[string]bool{"AssetTagged": true, "AssetUntagged": true}
+	ignoredTriggers = map[string]bool{"AssetTagged": true}
 )
 
 // recommendWebhookHandler strictly validates an Immich workflow webhook and

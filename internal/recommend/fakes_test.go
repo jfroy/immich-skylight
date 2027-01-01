@@ -45,7 +45,7 @@ type fakeImmich struct {
 	searches  int
 	ambiguous bool // next TagAssets returns ErrAmbiguous after applying
 	pageSize  int
-	version   immich.ServerVersion // zero means 3.2.2
+	version   immich.ServerVersion // zero means 4.0.1
 	infoErr   error                // returned by every AssetInfo when set
 }
 
@@ -64,7 +64,7 @@ func (f *fakeImmich) Version(context.Context) (immich.ServerVersion, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.version == (immich.ServerVersion{}) {
-		return immich.ServerVersion{Major: 3, Minor: 2, Patch: 2}, nil
+		return immich.ServerVersion{Major: 4, Patch: 1}, nil
 	}
 	return f.version, nil
 }

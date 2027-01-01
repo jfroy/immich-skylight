@@ -643,7 +643,7 @@ func (s *Syncer) managedDesired(ctx context.Context, ps *passState, add func(imm
 				return fmt.Errorf("reading managed asset %s: %w", id, err)
 			}
 		}
-		if a.Type != "IMAGE" || a.IsTrashed || a.IsOffline || a.IsArchived || (a.Visibility != "" && a.Visibility != "timeline") {
+		if a.Type != "IMAGE" || a.IsTrashed || a.IsOffline || a.Visibility != "timeline" {
 			continue
 		}
 		ps.managed[id] = digest

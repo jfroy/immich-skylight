@@ -32,7 +32,7 @@ const maxVerifyPerScan = 2000
 // identity inference happens here: only Immich's recognized people.
 func (s *Service) metadataGate(a immich.Asset) state.AssetMetadata {
 	m := state.AssetMetadata{
-		ID: a.ID, Visibility: visibility(a), MimeType: a.OriginalMimeType, ImmichUpdatedAt: a.UpdatedAt,
+		ID: a.ID, Visibility: a.Visibility, MimeType: a.OriginalMimeType, ImmichUpdatedAt: a.UpdatedAt,
 		ImageRevision: a.Checksum,
 	}
 	if a.Thumbhash != nil {
@@ -95,16 +95,6 @@ func (s *Service) metadataGate(a immich.Asset) state.AssetMetadata {
 	m.MetadataRevision = hashJSON([]any{a.Type, a.IsTrashed, a.IsOffline, m.Visibility, m.StackID, a.Stack != nil && a.Stack.PrimaryAssetID == a.ID,
 		m.People, m.Width, m.Height, m.CaptureDay})
 	return m
-}
-
-func visibility(a immich.Asset) string {
-	switch {
-	case a.Visibility != "":
-		return a.Visibility
-	case a.IsArchived:
-		return "archive"
-	}
-	return "timeline"
 }
 
 // record upserts discovery metadata and schedules analysis for new or

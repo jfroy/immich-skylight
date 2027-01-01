@@ -579,19 +579,18 @@ func TestCascadeGuard(t *testing.T) {
 }
 
 func TestUnsupportedImmichDegrades(t *testing.T) {
-	// Immich 3.2 introduced the structured search filter the client sends.
 	h := newHarness(t, nil)
 	h.im.mu.Lock()
-	h.im.version = immich.ServerVersion{Major: 3, Minor: 1, Patch: 9}
+	h.im.version = immich.ServerVersion{Major: 3, Minor: 4, Patch: 3}
 	h.im.mu.Unlock()
 	if h.svc.checkImmich(h.ctx) {
-		t.Fatal("Immich 3.1.9 accepted")
+		t.Fatal("Immich 3.4.3 accepted")
 	}
-	if r := strings.Join(h.svc.DegradedReasons(), ";"); !strings.Contains(r, "unsupported Immich 3.1.9 (need >= 3.2)") {
+	if r := strings.Join(h.svc.DegradedReasons(), ";"); !strings.Contains(r, "unsupported Immich 3.4.3 (need >= 4.0)") {
 		t.Errorf("degraded reasons = %q", r)
 	}
 	h.im.mu.Lock()
-	h.im.version = immich.ServerVersion{Major: 3, Minor: 2}
+	h.im.version = immich.ServerVersion{Major: 4}
 	h.im.mu.Unlock()
 	if !h.svc.checkImmich(h.ctx) {
 		t.Errorf("after upgrade: %v", h.svc.DegradedReasons())

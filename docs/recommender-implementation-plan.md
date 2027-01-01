@@ -510,10 +510,10 @@ endpoint, or GPU.
 - **Codegen:** ogen was chosen (per maintainer request) over hand-written DTOs; ogen
   enforces `additionalProperties: false`, enums, bounds and header parameters, and the
   contract tests drive the generated client.
-- **Immich compatibility:** Immich ≥ 3.2 is required. Metadata search sends only the
+- **Immich compatibility:** Immich ≥ 4.0 is required. Metadata search sends only the
   structured `filter` (people and tags as `any`, `updatedAt` bounds, `trashedAt: {eq:
   null}`) with Immich's opaque cursor. The client checks `GET /api/server/version`
-  before searching and refuses older servers, which could ignore the filter; sync then
+  before searching and refuses older servers; sync then
   makes no Skylight changes and the recommender reports degraded `immich` status. This
   also fixed a sync bug: the deprecated flat `tagIds` matched photos carrying *all*
   listed tags, so several `IMMICH_TAGS` selected their intersection instead of any of
@@ -609,6 +609,7 @@ that failed first:
 | Videos over the upload limit failed every pass | Skipped, one warning | `TestOversizedAssetIsSkippedNotFailed` |
 | Refresh tokens renewed inside go-skylight were lost | Every exchange is stored | `TestRotatedRefreshTokenIsStored` |
 | A failed login marked the upload outcome unknown | Definite failure | `TestUploadAmbiguity` |
+| v3 compatibility remained: a 3.2 minimum, and a fallback that treated an asset without `visibility` as in the timeline | 4.0 minimum; `visibility` must be `timeline` | `TestSearchRejectsOldServer`, `TestUnsupportedImmichDegrades`, `TestManagedPhotoOutsideTimelineNotUploaded` |
 
 ### Decisions made during implementation
 

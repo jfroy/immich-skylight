@@ -157,7 +157,7 @@ All configuration is via environment variables.
 
 | Variable | Default | Description |
 |---|---|---|
-| `IMMICH_URL` | — | Immich server URL. **Required.** Immich **3.2 or later**: searches use its structured filter, and the daemon refuses to search an older server rather than risk an unfiltered result. |
+| `IMMICH_URL` | — | Immich server URL. **Required.** Immich **4.0 or later**; the daemon refuses to search an older server. |
 | `IMMICH_API_KEY` | — | Immich API key (Account Settings → API Keys). **Required.** See [API key permissions](#immich-api-key-permissions). |
 | `IMMICH_FAVORITES` | `true` | Sync favorited photos. |
 | `IMMICH_TAGS` | — | Comma-separated tag names or full paths (`Skylight`, `Family/Skylight`). Case-insensitive. Any listed tag qualifies (a photo needs only one of them), including photos carrying a child tag. |
@@ -192,7 +192,7 @@ Create the key with only these permissions (Immich → Account Settings → API 
 | `asset.download` | `GET /assets/{id}/original` — `IMMICH_IMAGE_SOURCE=original`, videos, and `fullsize` when Immich redirects to the original |
 | `tag.read` | `GET /tags` — resolving `IMMICH_TAGS` |
 | `tag.create` | `PUT /tags` — upserting the per-frame tags (`IMMICH_FRAME_TAG_TEMPLATE`). Not needed if that is disabled. |
-| `tag.update` | `PUT /tags/{id}` — renaming a frame tag when its frame is renamed in Skylight. Optional; without it a frame rename fails at startup with a clear error. |
+| `tag.update` | `PATCH /tags/{id}` — renaming a frame tag when its frame is renamed in Skylight. Optional; without it a frame rename fails at startup with a clear error. |
 | `tag.delete` | `DELETE /tags/{id}` — only with `PRUNE_FRAME_TAGS=true`. |
 | `person.read` | `GET /people`, `GET /people/{id}` — **recommender only**: listing and validating `RECOMMEND_PERSON_IDS` |
 | `tag.asset` | `PUT`/`DELETE /tags/{id}/assets` — **recommender only**: membership of its two managed tags |
@@ -222,7 +222,7 @@ be set (all three are on by default via favorites + the frame tag template).
 
 ### Instant sync with Immich Workflows
 
-Polling (`SYNC_INTERVAL`) always runs, but Immich ≥ 3.2 can push. Set `WEBHOOK_SECRET`
+Polling (`SYNC_INTERVAL`) always runs, but Immich can also push. Set `WEBHOOK_SECRET`
 to a random string, expose the `http` port to Immich (in-cluster Service / Compose
 network is enough; no ingress needed), then in Immich → *Utilities → Workflows* create:
 

@@ -168,22 +168,27 @@ func TestManagedDigestMismatchBlocks(t *testing.T) {
 	}
 }
 
-func TestManagedArchivedPhotoNotUploaded(t *testing.T) {
-	fi, fs, s, gate, _ := managedSetup(t)
-	img := jpegOf(10)
-	fi.images["a"] = img
-	a := asset("a", "image/jpeg", "IMAGE")
-	a["visibility"] = "archive"
-	a["isArchived"] = true
-	fi.byTag["pub"] = []map[string]any{a}
-	digest, _ := digestOf(t, img)
-	gate.sel.Ready = true
-	gate.sel.Approved["a"] = digest
-	if err := s.Once(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(fs.uploads) != 0 {
-		t.Fatal("archived managed asset uploaded")
+func TestManagedPhotoOutsideTimelineNotUploaded(t *testing.T) {
+	// Every Immich 4 response states the visibility, so an asset without one
+	// is not assumed to be in the timeline.
+	for name, visibility := range map[string]any{"archived": "archive", "locked": "locked", "unstated": nil} {
+		t.Run(name, func(t *testing.T) {
+			fi, fs, s, gate, _ := managedSetup(t)
+			img := jpegOf(10)
+			fi.images["a"] = img
+			a := asset("a", "image/jpeg", "IMAGE")
+			a["visibility"] = visibility
+			fi.byTag["pub"] = []map[string]any{a}
+			digest, _ := digestOf(t, img)
+			gate.sel.Ready = true
+			gate.sel.Approved["a"] = digest
+			if err := s.Once(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(fs.uploads) != 0 {
+				t.Fatal("managed asset outside the timeline uploaded")
+			}
+		})
 	}
 }
 
