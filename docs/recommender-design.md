@@ -816,13 +816,15 @@ With a cloud VLM there are no swaps, and phases are only an ordering.
 - **Two `Model`s**, `shieldstral-3b` and `qwen35-9b`: `format: safetensors`,
   `accelerator: cuda`, and a resource claim from `any-nvidia-gpu`.
 - **Two `InferenceService`s**, `skylight-guard` and `skylight-vlm`: `runtime: vllm`,
-  image `vllm/vllm-openai:v0.30.0` pinned by digest, no `replicas` (the pool owns them),
+  image `vllm/vllm-openai:v0.36.0` pinned by digest, no `replicas` (the pool owns them),
   `priority: batch` (never preempts other workloads), the GPU node selector,
   `skipModelInit: true` (vLLM downloads the pinned revision itself), `HF_HOME` on the
   cache PVC, and the pod label `immich-skylight/role: vllm`.
   - Guard: FP8, `max-model-len 8192`, 1 GiB KV cache, `--enforce-eager`, one image per prompt.
   - VLM: FP8 weights and KV cache, `max-model-len 16384`, 2 GiB KV cache,
-    `--enforce-eager`, up to six images per prompt.
+    `--enforce-eager`, up to six images per prompt, and compact structured output
+    (`disable_any_whitespace`). With whitespace allowed, Qwen3.5 was seen padding its JSON
+    with blanks until the token limit, which fails as truncated output.
 - **`ModelPool` `skylight-gpu`:** both members, `swapBudget: 300s`,
   `swapPolicy: reclaim-down`, `reclaimAfter: 5m`.
 - **`ModelRouter` `skylight`:** one rule per served model name; unknown models match no
