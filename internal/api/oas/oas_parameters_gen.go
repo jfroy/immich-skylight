@@ -5,9 +5,9 @@ package oas
 import (
 	"net/http"
 	"net/url"
+	"uuid"
 
 	"github.com/go-faster/errors"
-	"github.com/google/uuid"
 	"github.com/ogen-go/ogen/conv"
 	"github.com/ogen-go/ogen/middleware"
 	"github.com/ogen-go/ogen/ogenerrors"
@@ -75,7 +75,7 @@ func decodeApplyPlanParams(args [1]string, argsEscaped bool, r *http.Request) (p
 					return err
 				}
 
-				c, err := conv.ToUUID(val)
+				c, err := conv.ToUUIDOf[uuid.UUID](val)
 				if err != nil {
 					return err
 				}
@@ -258,7 +258,7 @@ func decodeCancelJobParams(args [1]string, argsEscaped bool, r *http.Request) (p
 					return err
 				}
 
-				c, err := conv.ToUUID(val)
+				c, err := conv.ToUUIDOf[uuid.UUID](val)
 				if err != nil {
 					return err
 				}
@@ -820,7 +820,7 @@ func decodeGetCandidateParams(args [1]string, argsEscaped bool, r *http.Request)
 					return err
 				}
 
-				c, err := conv.ToUUID(val)
+				c, err := conv.ToUUIDOf[uuid.UUID](val)
 				if err != nil {
 					return err
 				}
@@ -885,7 +885,7 @@ func decodeGetJobParams(args [1]string, argsEscaped bool, r *http.Request) (para
 					return err
 				}
 
-				c, err := conv.ToUUID(val)
+				c, err := conv.ToUUIDOf[uuid.UUID](val)
 				if err != nil {
 					return err
 				}
@@ -950,7 +950,7 @@ func decodeGetPlanParams(args [1]string, argsEscaped bool, r *http.Request) (par
 					return err
 				}
 
-				c, err := conv.ToUUID(val)
+				c, err := conv.ToUUIDOf[uuid.UUID](val)
 				if err != nil {
 					return err
 				}

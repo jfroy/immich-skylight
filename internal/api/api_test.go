@@ -252,7 +252,10 @@ func TestRequestValidation(t *testing.T) {
 			if resp.StatusCode != c.status {
 				t.Fatalf("%d, want %d: %s", resp.StatusCode, c.status, b)
 			}
-			problemCode(t, resp, b)
+			code := problemCode(t, resp, b)
+			if want := map[int]string{400: "invalid_request", 413: "too_large"}[c.status]; want != "" && code != want {
+				t.Errorf("code %q, want %q: %s", code, want, b)
+			}
 		})
 	}
 }
