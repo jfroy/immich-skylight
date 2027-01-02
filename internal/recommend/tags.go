@@ -208,6 +208,9 @@ type ReflectResult struct {
 	DryRun     bool `json:"dry_run,omitempty"`
 }
 
+// errCandidateUnbound means that the candidate tag has no usable binding.
+var errCandidateUnbound = errors.New("candidate tag is not bound")
+
 // reflectCandidates converges the candidate tag onto metadata-qualified
 // assets (pending, held and rejected included). Removals are limited to
 // assets whose disqualification was established by an authoritative read;
@@ -217,7 +220,7 @@ func (s *Service) reflectCandidates(ctx context.Context) (ReflectResult, error) 
 	var res ReflectResult
 	b, ok := s.binding(ctx, state.RoleCandidate)
 	if !ok {
-		return res, errors.New("candidate tag is not bound")
+		return res, errCandidateUnbound
 	}
 	now := s.now()
 	observed, err := s.im.TagMembers(ctx, b.TagID)
@@ -443,6 +446,7 @@ func (s *Service) projectPublish(ctx context.Context) (ProjectResult, error) {
 		return res, err
 	}
 	if err := s.st.ReplaceObservedMembership(ctx, state.RolePublish, observed, now); err != nil {
+		s.setDegraded("projection", "recording publish tag members: "+err.Error())
 		return res, err
 	}
 	candObserved, _ := s.st.ObservedMembers(ctx, state.RoleCandidate)

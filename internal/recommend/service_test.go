@@ -596,3 +596,24 @@ func TestUnsupportedImmichDegrades(t *testing.T) {
 		t.Errorf("after upgrade: %v", h.svc.DegradedReasons())
 	}
 }
+
+// A periodic candidate readback that fails must show in the status and the
+// log: otherwise the tag goes stale with nothing to say so.
+func TestFailedCandidateReflectionDegrades(t *testing.T) {
+	h := newHarness(t, nil)
+	h.im.addAsset(h.clock.Now(), markGood, personA)
+	h.svc.slowTick(h.ctx)
+	if h.svc.isDegraded("candidates") {
+		t.Fatalf("degraded after a good pass: %v", h.svc.DegradedReasons())
+	}
+	h.im.membersErr = errors.New("disk I/O error")
+	h.svc.slowTick(h.ctx)
+	if got := strings.Join(h.svc.DegradedReasons(), "; "); !strings.Contains(got, "disk I/O error") {
+		t.Fatalf("failed readback not reported: %q", got)
+	}
+	h.im.membersErr = nil
+	h.svc.slowTick(h.ctx)
+	if h.svc.isDegraded("candidates") {
+		t.Fatalf("still degraded after recovery: %v", h.svc.DegradedReasons())
+	}
+}

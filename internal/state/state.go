@@ -67,11 +67,13 @@ func Open(ctx context.Context, path string) (*State, error) {
 	}
 	// Pragmas are connection-scoped in modernc.org/sqlite, so set them on the
 	// DSN rather than in a migration. journal_mode is also persisted in the file.
+	// temp_store: the container has no writable directory for temporary files.
 	dsn := "file:" + path +
 		"?_pragma=busy_timeout(5000)" +
 		"&_pragma=journal_mode(WAL)" +
 		"&_pragma=synchronous(NORMAL)" +
-		"&_pragma=foreign_keys(1)"
+		"&_pragma=foreign_keys(1)" +
+		"&_pragma=temp_store(MEMORY)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		lock.Close()
@@ -115,7 +117,7 @@ func OpenReadOnly(ctx context.Context, path string) (*State, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)")
 	if err != nil {
 		return nil, fmt.Errorf("opening state db: %w", err)
 	}

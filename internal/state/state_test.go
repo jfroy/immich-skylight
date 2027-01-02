@@ -87,3 +87,30 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Errorf("version changed on reopen: %d -> %d", v, st.SchemaVersion)
 	}
 }
+
+// The container has a read-only root and no /tmp, so SQLite cannot create a
+// temporary file there. Temporary tables and sorts must stay in memory.
+func TestTemporaryDataStaysInMemory(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	rw, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rw.Close()
+	ro, err := OpenReadOnly(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	const memory = 2 // https://www.sqlite.org/pragma.html#pragma_temp_store
+	for name, st := range map[string]*State{"read-write": rw, "read-only": ro} {
+		var got int
+		if err := st.db.QueryRowContext(ctx, `PRAGMA temp_store`).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != memory {
+			t.Errorf("%s: temp_store = %d, want %d (memory)", name, got, memory)
+		}
+	}
+}

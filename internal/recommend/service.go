@@ -375,10 +375,22 @@ func (s *Service) slowTick(ctx context.Context) {
 	s.bindTags(ctx)
 	s.autoScan(ctx)
 	s.revalidateSelection(ctx)
-	s.reflectCandidates(ctx)
+	s.autoReflect(ctx)
 	s.autoPublish(ctx)
 	s.prune(ctx)
 	s.recordMetrics(ctx)
+}
+
+// autoReflect is the periodic candidate reflection. Nobody waits for its
+// result, so a failure is reported as degraded status.
+func (s *Service) autoReflect(ctx context.Context) {
+	_, err := s.reflectCandidates(ctx)
+	switch {
+	case err == nil, errors.Is(err, errCandidateUnbound): // bindTags reports an unusable tag
+		s.setDegraded("candidates", "")
+	case ctx.Err() == nil:
+		s.setDegraded("candidates", "candidate tag not updated: "+err.Error())
+	}
 }
 
 // fastTick drains the tag outbox and applies revocations promptly.

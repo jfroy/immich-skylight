@@ -32,21 +32,22 @@ const (
 // fakeImmich is an in-memory Immich implementing the recommender's
 // consumer-owned interface.
 type fakeImmich struct {
-	mu        sync.Mutex
-	people    map[string]immich.Person
-	assets    map[string]immich.Asset
-	images    map[string][]byte
-	tags      map[string]immich.Tag
-	members   map[string]map[string]bool
-	nextTag   int
-	upserts   int
-	tagWrites int
-	failAfter int // SearchPage fails after this many calls (0 = never)
-	searches  int
-	ambiguous bool // next TagAssets returns ErrAmbiguous after applying
-	pageSize  int
-	version   immich.ServerVersion // zero means 4.0.1
-	infoErr   error                // returned by every AssetInfo when set
+	mu         sync.Mutex
+	people     map[string]immich.Person
+	assets     map[string]immich.Asset
+	images     map[string][]byte
+	tags       map[string]immich.Tag
+	members    map[string]map[string]bool
+	nextTag    int
+	upserts    int
+	tagWrites  int
+	failAfter  int // SearchPage fails after this many calls (0 = never)
+	searches   int
+	membersErr error // TagMembers fails with this
+	ambiguous  bool  // next TagAssets returns ErrAmbiguous after applying
+	pageSize   int
+	version    immich.ServerVersion // zero means 4.0.1
+	infoErr    error                // returned by every AssetInfo when set
 }
 
 func newFakeImmich() *fakeImmich {
@@ -229,6 +230,9 @@ func (f *fakeImmich) TagAssets(_ context.Context, tagID string, ids []string, ad
 func (f *fakeImmich) TagMembers(_ context.Context, tagID string) (map[string]bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.membersErr != nil {
+		return nil, f.membersErr
+	}
 	out := map[string]bool{}
 	for id := range f.members[tagID] {
 		out[id] = true
