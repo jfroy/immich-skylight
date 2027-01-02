@@ -14,9 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/go-faster/jx"
-	"github.com/google/uuid"
 	ogenerrors "github.com/ogen-go/ogen/ogenerrors"
 
 	"github.com/jfroy/immich-skylight/internal/api/oas"
@@ -113,12 +113,17 @@ func (h *Handler) NewError(ctx context.Context, err error) *oas.ProblemStatusCod
 	var pe *problemError
 	var ae *recommend.APIError
 	var se *ogenerrors.SecurityError
+	var dpe *ogenerrors.DecodeParamsError
+	var dre *ogenerrors.DecodeRequestError
 	switch {
 	case errors.As(err, &se):
 		status, code, detail = http.StatusUnauthorized, "unauthorized", "a valid bearer token is required"
 		if presented, _ := ctx.Value(presentedKey).(string); presented == PrincipalReader {
 			status, code, detail = http.StatusForbidden, "forbidden", "the operator token is required for this operation"
 		}
+	case errors.As(err, &dpe), errors.As(err, &dre):
+		status, code = requestProblem(err)
+		detail = err.Error()
 	case errors.As(err, &pe):
 		status, code, detail = pe.status, pe.code, pe.detail
 	case errors.As(err, &ae):
@@ -135,6 +140,15 @@ func (h *Handler) NewError(ctx context.Context, err error) *oas.ProblemStatusCod
 		h.log.ErrorContext(ctx, "control API error", "err", err)
 	}
 	return &oas.ProblemStatusCode{StatusCode: status, Response: newProblem(status, code, detail)}
+}
+
+// requestProblem classifies an error reading or validating a request.
+func requestProblem(err error) (status int, code string) {
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		return http.StatusRequestEntityTooLarge, "too_large"
+	}
+	return http.StatusBadRequest, "invalid_request"
 }
 
 func newProblem(status int, code, detail string) oas.Problem {

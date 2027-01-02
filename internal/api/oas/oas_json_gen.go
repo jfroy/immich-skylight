@@ -6,10 +6,10 @@ import (
 	"math/bits"
 	"strconv"
 	"time"
+	"uuid"
 
 	"github.com/go-faster/errors"
 	"github.com/go-faster/jx"
-	"github.com/google/uuid"
 	"github.com/ogen-go/ogen/json"
 	"github.com/ogen-go/ogen/validate"
 )
@@ -29,7 +29,7 @@ func (s *AdoptionPreview) encodeFields(e *jx.Encoder) {
 	}
 	{
 		e.FieldStart("tag_id")
-		json.EncodeUUID(e, s.TagID)
+		json.EncodeUUIDOf(e, s.TagID)
 	}
 	{
 		e.FieldStart("path")
@@ -52,7 +52,7 @@ func (s *AdoptionPreview) encodeFields(e *jx.Encoder) {
 			e.FieldStart("sample_remove")
 			e.ArrStart()
 			for _, elem := range s.SampleRemove {
-				json.EncodeUUID(e, elem)
+				json.EncodeUUIDOf(e, elem)
 			}
 			e.ArrEnd()
 		}
@@ -96,7 +96,7 @@ func (s *AdoptionPreview) Decode(d *jx.Decoder) error {
 		case "tag_id":
 			requiredBitSet[0] |= 1 << 1
 			if err := func() error {
-				v, err := json.DecodeUUID(d)
+				v, err := json.DecodeUUIDOf[uuid.UUID](d)
 				s.TagID = v
 				if err != nil {
 					return err
@@ -158,7 +158,7 @@ func (s *AdoptionPreview) Decode(d *jx.Decoder) error {
 				s.SampleRemove = make([]uuid.UUID, 0)
 				if err := d.Arr(func(d *jx.Decoder) error {
 					var elem uuid.UUID
-					v, err := json.DecodeUUID(d)
+					v, err := json.DecodeUUIDOf[uuid.UUID](d)
 					elem = v
 					if err != nil {
 						return err
@@ -298,7 +298,7 @@ func (s *AnalysisRequest) encodeFields(e *jx.Encoder) {
 			e.FieldStart("asset_ids")
 			e.ArrStart()
 			for _, elem := range s.AssetIds {
-				json.EncodeUUID(e, elem)
+				json.EncodeUUIDOf(e, elem)
 			}
 			e.ArrEnd()
 		}
@@ -350,7 +350,7 @@ func (s *AnalysisRequest) Decode(d *jx.Decoder) error {
 				s.AssetIds = make([]uuid.UUID, 0)
 				if err := d.Arr(func(d *jx.Decoder) error {
 					var elem uuid.UUID
-					v, err := json.DecodeUUID(d)
+					v, err := json.DecodeUUIDOf[uuid.UUID](d)
 					elem = v
 					if err != nil {
 						return err
@@ -504,7 +504,7 @@ func (s *Candidate) Encode(e *jx.Encoder) {
 func (s *Candidate) encodeFields(e *jx.Encoder) {
 	{
 		e.FieldStart("id")
-		json.EncodeUUID(e, s.ID)
+		json.EncodeUUIDOf(e, s.ID)
 	}
 	{
 		e.FieldStart("status")
@@ -554,7 +554,7 @@ func (s *Candidate) encodeFields(e *jx.Encoder) {
 		e.FieldStart("matched_people")
 		e.ArrStart()
 		for _, elem := range s.MatchedPeople {
-			json.EncodeUUID(e, elem)
+			json.EncodeUUIDOf(e, elem)
 		}
 		e.ArrEnd()
 	}
@@ -612,7 +612,7 @@ func (s *Candidate) Decode(d *jx.Decoder) error {
 		case "id":
 			requiredBitSet[0] |= 1 << 0
 			if err := func() error {
-				v, err := json.DecodeUUID(d)
+				v, err := json.DecodeUUIDOf[uuid.UUID](d)
 				s.ID = v
 				if err != nil {
 					return err
@@ -721,7 +721,7 @@ func (s *Candidate) Decode(d *jx.Decoder) error {
 				s.MatchedPeople = make([]uuid.UUID, 0)
 				if err := d.Arr(func(d *jx.Decoder) error {
 					var elem uuid.UUID
-					v, err := json.DecodeUUID(d)
+					v, err := json.DecodeUUIDOf[uuid.UUID](d)
 					elem = v
 					if err != nil {
 						return err
@@ -857,7 +857,7 @@ func (s *CandidateDetail) Encode(e *jx.Encoder) {
 func (s *CandidateDetail) encodeFields(e *jx.Encoder) {
 	{
 		e.FieldStart("id")
-		json.EncodeUUID(e, s.ID)
+		json.EncodeUUIDOf(e, s.ID)
 	}
 	{
 		e.FieldStart("status")
@@ -907,7 +907,7 @@ func (s *CandidateDetail) encodeFields(e *jx.Encoder) {
 		e.FieldStart("matched_people")
 		e.ArrStart()
 		for _, elem := range s.MatchedPeople {
-			json.EncodeUUID(e, elem)
+			json.EncodeUUIDOf(e, elem)
 		}
 		e.ArrEnd()
 	}
@@ -1009,7 +1009,7 @@ func (s *CandidateDetail) Decode(d *jx.Decoder) error {
 		case "id":
 			requiredBitSet[0] |= 1 << 0
 			if err := func() error {
-				v, err := json.DecodeUUID(d)
+				v, err := json.DecodeUUIDOf[uuid.UUID](d)
 				s.ID = v
 				if err != nil {
 					return err
@@ -1118,7 +1118,7 @@ func (s *CandidateDetail) Decode(d *jx.Decoder) error {
 				s.MatchedPeople = make([]uuid.UUID, 0)
 				if err := d.Arr(func(d *jx.Decoder) error {
 					var elem uuid.UUID
-					v, err := json.DecodeUUID(d)
+					v, err := json.DecodeUUIDOf[uuid.UUID](d)
 					elem = v
 					if err != nil {
 						return err
@@ -2322,7 +2322,7 @@ func (s *Job) Encode(e *jx.Encoder) {
 func (s *Job) encodeFields(e *jx.Encoder) {
 	{
 		e.FieldStart("id")
-		json.EncodeUUID(e, s.ID)
+		json.EncodeUUIDOf(e, s.ID)
 	}
 	{
 		e.FieldStart("kind")
@@ -2424,7 +2424,7 @@ func (s *Job) Decode(d *jx.Decoder) error {
 		case "id":
 			requiredBitSet[0] |= 1 << 0
 			if err := func() error {
-				v, err := json.DecodeUUID(d)
+				v, err := json.DecodeUUIDOf[uuid.UUID](d)
 				s.ID = v
 				if err != nil {
 					return err
@@ -3586,6 +3586,9 @@ func (o *OptBool) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptBool) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -3593,6 +3596,10 @@ func (s OptBool) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptBool) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = OptBool{}
+		return nil
+	}
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -3619,6 +3626,9 @@ func (o *OptCandidateStatus) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptCandidateStatus) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -3626,6 +3636,10 @@ func (s OptCandidateStatus) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptCandidateStatus) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = OptCandidateStatus{}
+		return nil
+	}
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -3654,6 +3668,9 @@ func (o *OptInt) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptInt) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -3661,6 +3678,10 @@ func (s OptInt) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptInt) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = OptInt{}
+		return nil
+	}
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -3688,6 +3709,9 @@ func (o *OptJobEffective) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptJobEffective) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -3695,6 +3719,10 @@ func (s OptJobEffective) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptJobEffective) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = OptJobEffective{}
+		return nil
+	}
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -3721,6 +3749,9 @@ func (o *OptJobKind) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptJobKind) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -3728,6 +3759,10 @@ func (s OptJobKind) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptJobKind) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = OptJobKind{}
+		return nil
+	}
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -3755,6 +3790,9 @@ func (o *OptJobProgressCounts) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptJobProgressCounts) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -3762,6 +3800,10 @@ func (s OptJobProgressCounts) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptJobProgressCounts) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = OptJobProgressCounts{}
+		return nil
+	}
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -3789,6 +3831,9 @@ func (o *OptJobRequest) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptJobRequest) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -3796,6 +3841,10 @@ func (s OptJobRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptJobRequest) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = OptJobRequest{}
+		return nil
+	}
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -3822,6 +3871,9 @@ func (o *OptJobStatus) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptJobStatus) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -3829,6 +3881,10 @@ func (s OptJobStatus) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptJobStatus) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = OptJobStatus{}
+		return nil
+	}
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -3873,6 +3929,9 @@ func (o *OptNilDateTime) Decode(d *jx.Decoder, format func(*jx.Decoder) (time.Ti
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptNilDateTime) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e, json.EncodeDateTime)
 	return e.Bytes(), nil
@@ -3924,6 +3983,9 @@ func (o *OptNilFloat64) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptNilFloat64) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -3975,6 +4037,9 @@ func (o *OptNilInt) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptNilInt) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -4026,6 +4091,9 @@ func (o *OptNilInt64) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptNilInt64) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -4075,6 +4143,9 @@ func (o *OptNilJobError) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptNilJobError) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -4125,6 +4196,9 @@ func (o *OptNilJobResult) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptNilJobResult) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -4176,6 +4250,9 @@ func (o *OptNilString) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptNilString) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -4196,7 +4273,7 @@ func (o OptNilUUID) Encode(e *jx.Encoder) {
 		e.Null()
 		return
 	}
-	json.EncodeUUID(e, o.Value)
+	json.EncodeUUIDOf(e, o.Value)
 }
 
 // Decode decodes uuid.UUID from json.
@@ -4217,7 +4294,7 @@ func (o *OptNilUUID) Decode(d *jx.Decoder) error {
 	}
 	o.Set = true
 	o.Null = false
-	v, err := json.DecodeUUID(d)
+	v, err := json.DecodeUUIDOf[uuid.UUID](d)
 	if err != nil {
 		return err
 	}
@@ -4227,6 +4304,9 @@ func (o *OptNilUUID) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptNilUUID) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -4262,6 +4342,9 @@ func (o *OptString) Decode(d *jx.Decoder) error {
 
 // MarshalJSON implements stdjson.Marshaler.
 func (s OptString) MarshalJSON() ([]byte, error) {
+	if !s.Set {
+		return []byte("null"), nil
+	}
 	e := jx.Encoder{}
 	s.Encode(&e)
 	return e.Bytes(), nil
@@ -4269,6 +4352,10 @@ func (s OptString) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptString) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = OptString{}
+		return nil
+	}
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -4755,7 +4842,7 @@ func (s *Person) Encode(e *jx.Encoder) {
 func (s *Person) encodeFields(e *jx.Encoder) {
 	{
 		e.FieldStart("id")
-		json.EncodeUUID(e, s.ID)
+		json.EncodeUUIDOf(e, s.ID)
 	}
 	{
 		e.FieldStart("name")
@@ -4790,7 +4877,7 @@ func (s *Person) Decode(d *jx.Decoder) error {
 		case "id":
 			requiredBitSet[0] |= 1 << 0
 			if err := func() error {
-				v, err := json.DecodeUUID(d)
+				v, err := json.DecodeUUIDOf[uuid.UUID](d)
 				s.ID = v
 				if err != nil {
 					return err
@@ -4902,7 +4989,7 @@ func (s *Plan) Encode(e *jx.Encoder) {
 func (s *Plan) encodeFields(e *jx.Encoder) {
 	{
 		e.FieldStart("id")
-		json.EncodeUUID(e, s.ID)
+		json.EncodeUUIDOf(e, s.ID)
 	}
 	{
 		e.FieldStart("kind")
@@ -5030,7 +5117,7 @@ func (s *Plan) Decode(d *jx.Decoder) error {
 		case "id":
 			requiredBitSet[0] |= 1 << 0
 			if err := func() error {
-				v, err := json.DecodeUUID(d)
+				v, err := json.DecodeUUIDOf[uuid.UUID](d)
 				s.ID = v
 				if err != nil {
 					return err
@@ -5332,7 +5419,7 @@ func (s *PlanChange) Encode(e *jx.Encoder) {
 func (s *PlanChange) encodeFields(e *jx.Encoder) {
 	{
 		e.FieldStart("asset_id")
-		json.EncodeUUID(e, s.AssetID)
+		json.EncodeUUIDOf(e, s.AssetID)
 	}
 	{
 		e.FieldStart("reason")
@@ -5376,7 +5463,7 @@ func (s *PlanChange) Decode(d *jx.Decoder) error {
 		case "asset_id":
 			requiredBitSet[0] |= 1 << 0
 			if err := func() error {
-				v, err := json.DecodeUUID(d)
+				v, err := json.DecodeUUIDOf[uuid.UUID](d)
 				s.AssetID = v
 				if err != nil {
 					return err
@@ -9405,7 +9492,7 @@ func (s *TagAdoptionRequest) encodeFields(e *jx.Encoder) {
 	}
 	{
 		e.FieldStart("tag_id")
-		json.EncodeUUID(e, s.TagID)
+		json.EncodeUUIDOf(e, s.TagID)
 	}
 	{
 		e.FieldStart("selector_transition_ack")
@@ -9448,7 +9535,7 @@ func (s *TagAdoptionRequest) Decode(d *jx.Decoder) error {
 		case "tag_id":
 			requiredBitSet[0] |= 1 << 1
 			if err := func() error {
-				v, err := json.DecodeUUID(d)
+				v, err := json.DecodeUUIDOf[uuid.UUID](d)
 				s.TagID = v
 				if err != nil {
 					return err

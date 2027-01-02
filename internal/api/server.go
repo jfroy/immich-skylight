@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -58,11 +57,7 @@ func NewServer(o ServerOptions) (http.Handler, error) {
 	h := o.Handler
 	apiSrv, err := oas.NewServer(h, h,
 		oas.WithErrorHandler(func(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
-			status, code := http.StatusBadRequest, "invalid_request"
-			var mbe *http.MaxBytesError
-			if errors.As(err, &mbe) {
-				status, code = http.StatusRequestEntityTooLarge, "too_large"
-			}
+			status, code := requestProblem(err)
 			writeProblem(w, status, code, err.Error())
 		}),
 		oas.WithNotFound(func(w http.ResponseWriter, r *http.Request) {

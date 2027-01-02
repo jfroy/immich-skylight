@@ -5,10 +5,10 @@ package oas
 import (
 	"fmt"
 	"time"
+	"uuid"
 
 	"github.com/go-faster/errors"
 	"github.com/go-faster/jx"
-	"github.com/google/uuid"
 )
 
 func (s *ProblemStatusCode) Error() string {
