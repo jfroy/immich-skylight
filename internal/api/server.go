@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 
 	specs "github.com/jfroy/immich-skylight/api"
 	"github.com/jfroy/immich-skylight/internal/api/oas"
