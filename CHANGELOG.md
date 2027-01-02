@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.2](https://github.com/jfroy/immich-skylight/compare/v0.3.1...v0.3.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/ogen-go/ogen to v1.27.0 ([#31](https://github.com/jfroy/immich-skylight/issues/31)) ([8b48e74](https://github.com/jfroy/immich-skylight/commit/8b48e74d26a531e17c0d6b739a7333a4843951ca))
+* **deps:** update module go.yaml.in/yaml/v3 to v4 ([18e5fad](https://github.com/jfroy/immich-skylight/commit/18e5fad7081de2d2cfcbd7c093d9de8f95330855))
+* **deps:** update module go.yaml.in/yaml/v3 to v4 ([#42](https://github.com/jfroy/immich-skylight/issues/42)) ([f87886f](https://github.com/jfroy/immich-skylight/commit/f87886f2eeaaa447be1916977a92ef69c8eb2943))
+* **recommender:** keep SQLite temporary data in memory ([1f907d5](https://github.com/jfroy/immich-skylight/commit/1f907d51809dad5b77ac787062463b7713ad7a2e))
+
 ## [0.3.1](https://github.com/jfroy/immich-skylight/compare/v0.3.0...v0.3.1) (2027-01-01)
 
 
